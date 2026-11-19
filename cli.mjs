@@ -17,7 +17,18 @@ class CliUsageError extends AppError {
   }
 }
 
-const BOOLEAN_FLAGS = ['dry', 'go', 'confirm', 'force', 'json', 'source-stopped'];
+const BOOLEAN_FLAGS = [
+  'dry',
+  'go',
+  'confirm',
+  'force',
+  'json',
+  'help',
+  'probe',
+  'source-stopped',
+  'target-stopped',
+  'failed-only'
+];
 
 function parseArgs(argv) {
   const command = [];
@@ -107,7 +118,34 @@ async function dispatch(runtime, principal, action, input = {}, mode = 'dry', ex
   });
 }
 
-/** Read-only lookup of the local owner; only creates it when missing. */
+function canBootstrapLocalOwner(runtime, state) {
+  if (runtime.store?.readOnly === true) return false;
+  if (state?.migration?.phase === 'released') return false;
+  if (state?.recovery?.phase === 'readonly') return false;
+  return !Object.values(state?.principals || {}).some(
+    (principal) =>
+      principal &&
+      principal.kind === 'human' &&
+      principal.role === 'owner' &&
+      principal.sourceKind === 'local_cli' &&
+      Boolean(principal.revokedAt)
+  );
+}
+
+function isReadOnlyInspection(command) {
+  return (
+    (command[0] === 'im' && command[1] === 'status') ||
+    (command[0] === 'migration' && command[1] === 'status') ||
+    (command[0] === 'backup' && (command[1] === 'status' || command[1] === 'verify')) ||
+    (command[0] === 'recovery' && command[1] === 'inspect') ||
+    (command[0] === 'task' && command[1] === 'get')
+  );
+}
+
+/**
+ * Pure read-only lookup of the local owner when present; only bootstraps once on
+ * a fresh, writable, unrevoked ledger unless `createIfMissing` is false.
+ */
 async function localOwner(runtime, { createIfMissing = true } = {}) {
   const state = await runtime.store.getSnapshot();
   let found = null;
@@ -123,7 +161,7 @@ async function localOwner(runtime, { createIfMissing = true } = {}) {
     ) || null;
   }
   if (found) return found;
-  if (!createIfMissing) return null;
+  if (!createIfMissing || !canBootstrapLocalOwner(runtime, state)) return null;
   return runtime.store.transaction(async (draft, tx) => runtime.identity.ensureLocalOwner(tx));
 }
 
@@ -279,27 +317,32 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       [
         'dsh-bili-unified CLI',
         '',
-        'node cli.mjs status | config validate | config update --file <json> --confirm',
-        'node cli.mjs account verify | account resume --platform bilibili --note <note> --confirm',
-        'node cli.mjs browse --dry|--go | diary --date <date> --scope <scope> [--force]',
-        'node cli.mjs comment --draft <json> | approval decide <id> approve|reject --confirm --dry|--go',
+        'node cli.mjs status | config validate [--config <file>|--data-dir <dir>] | config update --file <json> --confirm',
+        'node cli.mjs account verify [--platform bilibili] | account resume --platform bilibili [--note <note>] --confirm',
+        'node cli.mjs browse --dry|--go | diary --date <date> [--scope <scope>] [--book <book>] [--force]',
+        'node cli.mjs comment --draft <json> | approval decide <id> approve|reject [--nonce <nonce>] --confirm --dry|--go',
         'node cli.mjs dm --to <mid> --text <text> --dry|--go',
         'node cli.mjs artifact import --file <path> --role <role> --confirm',
         'node cli.mjs production --job <json> --dry|--go | publish --job <json> --dry|--go',
-        'node cli.mjs publish complete <id> --bvid <bv> --confirm --note <note>',
-        'node cli.mjs publish void <task-id> --reason <text> --confirm',
+        'node cli.mjs publish complete <id> --bvid <bv> [--url <url>] [--note <note>] --confirm',
+        'node cli.mjs publish void <task-id> --reason <text> [--note <text>] --confirm',
         'node cli.mjs task get <id> | task cancel <id> --confirm | task resume <id> --confirm --dry|--go',
-        'node cli.mjs operation resolve <id> confirmed|not_sent --receipt <json> [--evidence-ref <ref>] --note <note> --confirm',
-        'node cli.mjs operation cancel <id> --reason <text> --confirm',
-        'node cli.mjs outbox resolve <id> confirmed|not_sent --receipt <json> --note <note> --confirm',
+        'node cli.mjs operation resolve <id> confirmed|not_sent [--receipt <json>] [--evidence-ref <ref>] [--note <note>] --confirm',
+        'node cli.mjs operation cancel <id> --reason <text> [--evidence <json>] --confirm',
+        'node cli.mjs outbox resolve <id> confirmed|not_sent [--receipt <json>] [--note <note>] --confirm',
         'node cli.mjs im bind --file <json> --confirm | im revoke <binding-id> --confirm | im probe | im listen [--seconds N] | im status [--probe]',
         'node cli.mjs migration <prepare|export|release|import|validate|activate|reauthorize|status|abort|disable-target|rollback|release-hold> ...',
-        'node cli.mjs migration reauthorize <id> --capabilities <comma-separated capabilities> --data-dir <dir> --confirm',
-        '  prepare --target <instance> [--executor-stop-evidence <text>] --confirm; activate <id> --receipt <file> --source-stopped --confirm',
-        '  release-hold <hold-id> --task <task-id> --note <note> --confirm',
+        '  prepare --target <instance> [--executor-stop-evidence <text>] --confirm; export <id> [--out <dir>]; status [--data-dir <dir>]',
+        '  import --from <dir> --data-dir <dir> --confirm; validate <id> --data-dir <dir>',
+        '  activate <id> --receipt <file> --data-dir <dir> --source-stopped --confirm',
+        '  reauthorize <id> --capabilities <comma-separated capabilities> --data-dir <dir> --confirm',
+        '  disable-target <id> [--target-data-dir <dir>] [--target-stopped] [--target-stop-evidence <text>] --confirm',
+        '  rollback <id> --target-data-dir <dir> --to <empty-dir> --confirm; release-hold <hold-id> --task <task-id> [--note <note>] --confirm',
         'node cli.mjs backup <policy|create|verify|status|record-restore|prune> ...',
+        '  record-restore <id> --recovery <recovery-id> [--target-instance <id>] [--new-epoch <epoch>] --confirm',
+        '  prune --dry [--keep-failed <n>] [--keep-failed-days <days>] [--failed-only] | prune --plan <id> --confirm',
         'node cli.mjs recovery <restore|inspect|reconcile|authorize|preserve> ...',
-        '  preserve --data-dir <dir> --note <note> --confirm',
+        '  authorize [<id>] --scope <json> [--evidence <id>] --confirm; preserve --data-dir <dir> [--note <note>] --confirm',
         '',
         'Global: --data-dir <dir> --config <file>. Sensitive actions require an interactive TTY.',
         ''
@@ -479,7 +522,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     humanVerifier: new TtyHumanVerifier(),
     logger: { warn: (message, meta) => stderr.write(`${message} ${JSON.stringify(meta || {})}\n`), info: () => {} }
   });
-  const principal = await localOwner(runtime);
+  const principal = await localOwner(runtime, { createIfMissing: !isReadOnlyInspection(command) });
   try {
     if (command[0] === 'status') {
       print(stdout, await runtime.status(principal));
@@ -668,6 +711,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     if (command[0] === 'publish' && command[1] === 'complete') {
       requireConfirm(flags, 'publish complete');
       const taskId = command[2];
+      if (!taskId) throw new CliUsageError('usage: publish complete <task-id> --bvid <bvid> --confirm [--note <note>]');
+      const bvid = requireFlag(flags, 'bvid', 'publish complete requires --bvid <bvid>');
       const state = await runtime.store.getSnapshot();
       const task = state.tasks[taskId];
       if (!task || task.kind !== 'publish') throw new AppError('FORBIDDEN', 'publish task not found');
@@ -675,11 +720,11 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         action: 'publish.complete',
         taskId,
         inputHash: task.inputHash,
-        bvid: String(flags.bvid),
+        bvid,
         note: truncateText(flags.note || '', 500)
       }, { io });
       print(stdout, await runtime.publisher.complete(
-        { taskId, bvid: flags.bvid, url: flags.url || null, note: flags.note || '' },
+        { taskId, bvid, url: flags.url || null, note: flags.note || '' },
         context
       ));
       return 0;
@@ -886,17 +931,10 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         targetDataDir: flags['target-data-dir'] || null,
         to: flags.to || null
       };
-      const importPayload = sub === 'import'
-        ? {
-            from: resolveRequiredDir('from', 'import'),
-            dataDir: resolveRequiredDir('data-dir', 'import')
-          }
-        : { from: null, dataDir: null };
       const bindingBySub = {
         prepare: { action: 'migration.prepare', targetInstanceId: preparePayload.targetInstanceId },
         export: { action: 'migration.export', migrationId },
         release: { action: 'migration.release', migrationId },
-        import: { action: 'migration.import', from: importPayload.from, dataDir: importPayload.dataDir },
         validate: { action: 'migration.validate', migrationId },
         activate: {
           action: 'migration.activate',
@@ -916,8 +954,6 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         print(stdout, await runtime.migration.export({ migrationId, out: flags.out || null }, context));
       } else if (sub === 'release') {
         print(stdout, await runtime.migration.release({ migrationId }, context));
-      } else if (sub === 'import') {
-        print(stdout, await runtime.migration.importPackage(importPayload, context));
       } else if (sub === 'validate') {
         print(stdout, await runtime.migration.validate(
           { migrationId, dataDir: resolveRequiredDir('data-dir', 'validate') },
@@ -986,7 +1022,34 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       }
       if (sub === 'prune') {
         if (flags.dry) {
-          print(stdout, await runtime.backupService.planPrune());
+          const planOptions = {};
+          if (flags['keep-failed'] !== undefined) {
+            if (flags['keep-failed'] === true || flags['keep-failed'] === '') {
+              throw new CliUsageError('backup prune --keep-failed requires a non-negative integer');
+            }
+            const parsed = Number(flags['keep-failed']);
+            if (!Number.isSafeInteger(parsed) || parsed < 0) {
+              throw new CliUsageError('backup prune --keep-failed must be a non-negative integer');
+            }
+            planOptions.keepFailedRecent = parsed;
+          }
+          if (flags['keep-failed-days'] !== undefined) {
+            if (flags['keep-failed-days'] === true || flags['keep-failed-days'] === '') {
+              throw new CliUsageError('backup prune --keep-failed-days requires a non-negative number');
+            }
+            const parsed = Number(flags['keep-failed-days']);
+            if (!Number.isFinite(parsed) || parsed < 0) {
+              throw new CliUsageError('backup prune --keep-failed-days must be a non-negative number');
+            }
+            planOptions.keepFailedDays = parsed;
+          }
+          if (flags['failed-only']) planOptions.failedOnly = true;
+          print(
+            stdout,
+            Object.keys(planOptions).length > 0
+              ? await runtime.backupService.planPrune(planOptions)
+              : await runtime.backupService.planPrune()
+          );
           return 0;
         }
         if (!flags.plan) throw new CliUsageError('backup prune requires --plan <id> --confirm');

@@ -1,9 +1,20 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { validateBackupPolicy } from '../src/backup-recovery.js';
 
+function resolveDestinationRoot() {
+  if (process.argv[2] && process.argv[2].trim()) return process.argv[2].trim();
+  try {
+    const out = execFileSync('wsl.exe', ['-e', 'bash', '-lc', 'hostname -I'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const ip = out.trim().split(/\s+/)[0];
+    if (ip && /^\d+\.\d+\.\d+\.\d+$/.test(ip)) return `\\\\${ip}\\dsh-bili-backups`;
+  } catch { /* fallback below */ }
+  return '\\\\172.30.28.135\\dsh-bili-backups';
+}
+
 const dataDir = 'C:\\Users\\22338\\.dsh\\dsh-bili-unified';
-const destinationRoot = '\\\\172.30.28.135\\dsh-bili-backups';
+const destinationRoot = resolveDestinationRoot();
 const verifiedBy = '白阑王';
 const now = new Date().toISOString();
 const verification = { independent: true, sourceRoot: dataDir, destinationRoot, verifiedBy, verifiedAt: now };

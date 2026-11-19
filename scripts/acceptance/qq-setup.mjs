@@ -101,7 +101,7 @@ const bindingFile = writeJson(path.join(WORK_DIR, 'im-binding.json'), {
   botAccountId: resolvedBot,
   senderRef: ownerQQ,
   conversationIds: [`private:${ownerQQ}`],
-  scopes: ['task.read.own', 'task.cancel.own', 'production.create']
+  scopes: ['task.read.own', 'task.cancel.own', 'production.create', 'comment.draft']
 });
 console.log('[acceptance] 绑定文件已生成:', bindingFile);
 

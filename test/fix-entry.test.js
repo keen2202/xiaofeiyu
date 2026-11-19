@@ -1125,3 +1125,153 @@ test('projectTask allow-list omits internal pointers even when present', () => {
   assert.equal(projected.input.text, 'hello');
   assert.deepEqual(projected.result, { readyForPublish: false });
 });
+
+test('CLI pure inspection commands do not bootstrap local owner or mutate the ledger', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'xfy-cli-inspect-ro-'));
+  try {
+    const imRes = await runCli(['im', 'status', '--data-dir', dir]);
+    assert.equal(imRes.code, 0);
+    const stateFile = path.join(dir, 'state.json');
+    const stateAfterIm = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+    assert.deepEqual(stateAfterIm.principals, {});
+    const baselineHash = await hashFile(stateFile);
+
+    assert.equal((await runCli(['migration', 'status', '--data-dir', dir])).code, 0);
+    assert.equal((await runCli(['backup', 'status', '--data-dir', dir])).code, 0);
+    await assert.rejects(
+      () => runCli(['recovery', 'inspect', '--data-dir', dir]),
+      (error) => error.code === 'RECOVERY_REQUIRED'
+    );
+    await assert.rejects(
+      () => runCli(['task', 'get', 'task_missing', '--data-dir', dir]),
+      (error) => error.code === 'FORBIDDEN'
+    );
+    assert.equal(await hashFile(stateFile), baselineHash, 'pure inspection commands must not write state.json');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI status never resurrects a revoked local owner or writes to released/readonly ledgers', async () => {
+  await withRuntime(async ({ runtime, owner, dir }) => {
+    await runtime.store.transaction(async (draft) => {
+      draft.principals[owner.id].revokedAt = new Date().toISOString();
+    });
+    await runtime.close();
+    const stateFile = path.join(dir, 'state.json');
+    const revokedHash = await hashFile(stateFile);
+    const revokedStatus = await runCli(['status', '--data-dir', dir]);
+    assert.equal(revokedStatus.code, 0);
+    assert.equal(await hashFile(stateFile), revokedHash, 'status must not create a new owner after revocation');
+    const parsedRevoked = JSON.parse(revokedStatus.stdout);
+    assert.equal(parsedRevoked.instance.status, 'active');
+
+    const rt2 = await createRuntime({ dataDir: dir, env: {}, logger: { warn() {}, info() {} } });
+    await rt2.store.transaction(async (draft) => {
+      draft.principals = {};
+      draft.migration.phase = 'released';
+    });
+    await rt2.close();
+    const releasedHash = await hashFile(stateFile);
+    assert.equal((await runCli(['status', '--data-dir', dir])).code, 0);
+    assert.equal(await hashFile(stateFile), releasedHash, 'status must not mutate a released ledger');
+
+    const rt3 = await createRuntime({ dataDir: dir, env: {}, logger: { warn() {}, info() {} } });
+    await rt3.store.transaction(async (draft) => {
+      draft.migration.phase = 'active';
+      draft.recovery.phase = 'readonly';
+    });
+    await rt3.close();
+    const readonlyHash = await hashFile(stateFile);
+    assert.equal((await runCli(['status', '--data-dir', dir])).code, 0);
+    assert.equal(await hashFile(stateFile), readonlyHash, 'status must not mutate a recovery-readonly ledger');
+  });
+});
+
+test('CLI boolean flags, publish complete usage guards, and help text stay consistent', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'xfy-cli-flags-'));
+  try {
+    const probeIm = await runCli(['--probe', 'im', 'status', '--data-dir', dir]);
+    assert.equal(probeIm.code, 0);
+    const imParsed = JSON.parse(probeIm.stdout);
+    assert.equal(imParsed.liveProbe.status, 'unavailable');
+
+    let disableArgs = null;
+    const fake = makeFakeRuntime({
+      extra: {
+        migration: {
+          async disableTarget(payload) {
+            disableArgs = payload;
+            return { disabled: true };
+          }
+        }
+      }
+    });
+    const disableRes = await runCli(
+      ['--target-stopped', 'migration', 'disable-target', 'mig_1', '--confirm', '--data-dir', dir],
+      { fake }
+    );
+    assert.equal(disableRes.code, 0);
+    assert.equal(disableArgs.migrationId, 'mig_1');
+    assert.equal(disableArgs.targetStopped, true);
+
+    await assert.rejects(
+      () => runCli(['publish', 'complete', '--confirm', '--data-dir', dir], { fake }),
+      (error) => error.code === 'CONFIG_INVALID' && /usage: publish complete/.test(error.message)
+    );
+    await assert.rejects(
+      () => runCli(['publish', 'complete', 'task_9', '--confirm', '--data-dir', dir], { fake }),
+      (error) => error.code === 'CONFIG_INVALID' && /requires --bvid/.test(error.message)
+    );
+
+    const help = await runCli(['--help']);
+    assert.equal(help.code, 0);
+    for (const fragment of [
+      'validate <id> --data-dir <dir>',
+      'activate <id> --receipt <file> --data-dir <dir>',
+      'record-restore',
+      'prune --dry [--keep-failed <n>] [--keep-failed-days <days>] [--failed-only]',
+      'im probe',
+      'im listen',
+      'im status [--probe]'
+    ]) {
+      assert.ok(help.stdout.includes(fragment), `--help should include ${fragment}`);
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI backup prune --dry passes failed retention flags and rejects invalid values', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'xfy-cli-prune-flags-'));
+  try {
+    let capturedOptions = null;
+    const fake = makeFakeRuntime({
+      extra: {
+        backupService: {
+          async planPrune(options) {
+            capturedOptions = options ?? null;
+            return { planId: 'plan_1', delete: [] };
+          }
+        }
+      }
+    });
+    const res = await runCli(
+      ['backup', 'prune', '--dry', '--keep-failed', '0', '--keep-failed-days', '7', '--failed-only', '--data-dir', dir],
+      { fake }
+    );
+    assert.equal(res.code, 0);
+    assert.deepEqual(capturedOptions, { keepFailedRecent: 0, keepFailedDays: 7, failedOnly: true });
+
+    await assert.rejects(
+      () => runCli(['backup', 'prune', '--dry', '--keep-failed', '-1', '--data-dir', dir], { fake }),
+      (error) => error.code === 'CONFIG_INVALID'
+    );
+    await assert.rejects(
+      () => runCli(['backup', 'prune', '--dry', '--keep-failed-days', 'abc', '--data-dir', dir], { fake }),
+      (error) => error.code === 'CONFIG_INVALID'
+    );
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

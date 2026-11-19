@@ -183,3 +183,55 @@ test('ENOSPC during a point copy keeps the last verified point and leaves no par
     await cleanup();
   }
 });
+
+test('status.points distinguishes verified, failed and invalid points and post-rename index failure leaves no orphan dir', async () => {
+  const { harness, backup, destinationRoot, cleanup } = await setupBackup();
+  try {
+    const v1 = await backup.create({ kind: 'ledger', requestId: 'pts-v1' }, harness.humanContext);
+    const v2 = await backup.create({ kind: 'ledger', requestId: 'pts-v2' }, harness.humanContext);
+
+    // Tamper v2 so verify marks it invalid in index.json.
+    const v2Dir = path.join(destinationRoot, 'backups', v2.backupId);
+    const v2Manifest = JSON.parse(await fs.readFile(path.join(v2Dir, 'manifest.json'), 'utf8'));
+    const v2State = v2Manifest.files.find((entry) => entry.role === 'state');
+    await fs.writeFile(path.join(v2Dir, v2State.path), '{"tampered":true}');
+    const verified = await backup.verify(v2.backupId);
+    assert.equal(verified.verified, false);
+
+    // Simulate index rename failure AFTER renameWithRetry moved tmpDir -> backups/<id>.
+    const origWriteIndex = backup._writeIndex.bind(backup);
+    let failWrite = true;
+    backup._writeIndex = async (...args) => {
+      if (failWrite) {
+        const err = new Error('EPERM: simulated index rename failure');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return origWriteIndex(...args);
+    };
+    await assert.rejects(
+      () => backup.create({ kind: 'ledger', requestId: 'pts-fail' }, harness.humanContext),
+      (error) => error.code === 'EPERM'
+    );
+    // Retrying the same manual requestId when still failing must deduplicate the failed entry in state.backups.
+    await assert.rejects(
+      () => backup.create({ kind: 'ledger', requestId: 'pts-fail' }, harness.humanContext),
+      (error) => error.code === 'EPERM'
+    );
+
+    const pointDirs = await fs.readdir(path.join(destinationRoot, 'backups'));
+    assert.deepEqual(pointDirs.sort(), [v1.backupId, v2.backupId].sort());
+
+    const status = await backup.status();
+    assert.deepEqual(status.points, { total: 3, verified: 1, failed: 1, invalid: 1 });
+
+    // Once fixed, retrying the same requestId succeeds and clears the prior failed record.
+    failWrite = false;
+    const recovered = await backup.create({ kind: 'ledger', requestId: 'pts-fail' }, harness.humanContext);
+    assert.equal(recovered.status, 'verified');
+    const afterStatus = await backup.status();
+    assert.deepEqual(afterStatus.points, { total: 3, verified: 2, failed: 0, invalid: 1 });
+  } finally {
+    await cleanup();
+  }
+});

@@ -878,13 +878,13 @@ Bundle 可以引用本机管理的 ArtifactStore 而不重复复制大视频；�
 
 ```text
 node cli.mjs status
-node cli.mjs config validate
+node cli.mjs config validate [--config <file>|--data-dir <dir>]
 node cli.mjs config update --file <json-file> --confirm
-node cli.mjs account verify --platform bilibili
-node cli.mjs browse --dry
-node cli.mjs diary --date YYYY-MM-DD --scope <scope> [--force]
+node cli.mjs account verify [--platform bilibili]
+node cli.mjs browse --dry|--go
+node cli.mjs diary --date YYYY-MM-DD [--scope <scope>] [--book <book>] [--force]
 node cli.mjs comment --draft <json-file>
-node cli.mjs approval decide <approval-id> approve|reject --confirm --dry|--go
+node cli.mjs approval decide <approval-id> approve|reject [--nonce <nonce>] --confirm --dry|--go
 node cli.mjs dm --to <mid> --text <text> --dry|--go
 node cli.mjs artifact import --file <path> --role <role> --confirm
 node cli.mjs production --job <json-file> --dry|--go
@@ -892,42 +892,47 @@ node cli.mjs task get <task-id>
 node cli.mjs task cancel <task-id> --confirm
 node cli.mjs task resume <task-id> --confirm --dry|--go
 node cli.mjs publish --job <json-file> --dry|--go
-node cli.mjs publish complete <task-id> --bvid <bvid> --confirm --note <note>
-node cli.mjs publish void <task-id> --reason <text> --confirm
-node cli.mjs operation resolve <id> confirmed|not_sent --receipt <json-file> [--evidence-ref <ref>] --note <note> --confirm
+node cli.mjs publish complete <task-id> --bvid <bvid> [--url <url>] [--note <note>] --confirm
+node cli.mjs publish void <task-id> --reason <text> [--note <text>] --confirm
+node cli.mjs operation resolve <id> confirmed|not_sent [--receipt <json-file>] [--evidence-ref <ref>] [--note <note>] --confirm
 node cli.mjs operation cancel <id> --reason <text> [--evidence <json-file>] --confirm
-node cli.mjs outbox resolve <outbox-id> confirmed|not_sent --receipt <json-file> --note <note> --confirm
-node cli.mjs account resume --platform bilibili --note <note> --confirm
+node cli.mjs outbox resolve <outbox-id> confirmed|not_sent [--receipt <json-file>] [--note <note>] --confirm
+node cli.mjs account resume --platform bilibili [--note <note>] --confirm
 node cli.mjs im bind --file <binding-json> --confirm
 node cli.mjs im revoke <binding-id> --confirm
+node cli.mjs im probe [--config <file>|--data-dir <dir>]
+node cli.mjs im listen [--seconds N] [--config <file>|--data-dir <dir>]
+node cli.mjs im status [--probe]
 node cli.mjs migration prepare --target <instance-id> [--executor-stop-evidence <text>] --confirm
-node cli.mjs migration export <migration-id> --out <directory>
+node cli.mjs migration export <migration-id> [--out <directory>]
 node cli.mjs migration release <migration-id> --confirm
-node cli.mjs migration import --from <directory> --data-dir <new-empty-directory>
-node cli.mjs migration validate <migration-id>
-node cli.mjs migration activate <migration-id> --receipt <file> --source-stopped --confirm
-node cli.mjs migration status
+node cli.mjs migration import --from <directory> --data-dir <new-empty-directory> --confirm
+node cli.mjs migration validate <migration-id> --data-dir <directory>
+node cli.mjs migration activate <migration-id> --receipt <file> --data-dir <directory> --source-stopped --confirm
+node cli.mjs migration reauthorize <migration-id> --capabilities <comma-separated> --data-dir <directory> --confirm
+node cli.mjs migration status [--data-dir <directory>]
 node cli.mjs migration abort <migration-id> --confirm
-node cli.mjs migration disable-target <migration-id> --target-data-dir <dir> --target-stopped --target-stop-evidence <text> --confirm
+node cli.mjs migration disable-target <migration-id> [--target-data-dir <dir>] [--target-stopped] [--target-stop-evidence <text>] --confirm
 node cli.mjs migration rollback <migration-id> --target-data-dir <dir> --to <empty-dir> --confirm
-node cli.mjs migration release-hold <hold-id> --task <task-id> --note <note> --confirm
+node cli.mjs migration release-hold <hold-id> --task <task-id> [--note <note>] --confirm
 node cli.mjs backup policy --file <policy-json> --confirm
-node cli.mjs backup create --kind ledger|full --confirm
+node cli.mjs backup create --kind ledger|full [--request <id>] --confirm
 node cli.mjs backup verify <backup-id>
 node cli.mjs backup status
-node cli.mjs backup prune --dry
+node cli.mjs backup record-restore <backup-id> --recovery <recovery-id> [--target-instance <id>] [--new-epoch <epoch>] [--restored-at <iso>] --confirm
+node cli.mjs backup prune --dry [--keep-failed <n>] [--keep-failed-days <days>] [--failed-only]
 node cli.mjs backup prune --plan <plan-id> --confirm
-node cli.mjs recovery restore --from <backup-directory> --to <new-empty-directory> --confirm
-node cli.mjs recovery inspect <recovery-id>
-node cli.mjs recovery preserve --data-dir <dir> --note <note> --confirm
-node cli.mjs recovery reconcile <recovery-id> --evidence <json-file> --confirm
-node cli.mjs recovery authorize <recovery-id> --scope <scope-id> --evidence <evidence-id> --confirm
+node cli.mjs recovery restore --from <backup-directory> --to <new-empty-directory> [--data-dir <source-data-dir>] --confirm
+node cli.mjs recovery inspect [<recovery-id>|--id <recovery-id>]
+node cli.mjs recovery preserve --data-dir <dir> [--note <note>] --confirm
+node cli.mjs recovery reconcile [<recovery-id>|--id <recovery-id>] --evidence <json-file> --confirm
+node cli.mjs recovery authorize [<recovery-id>|--id <recovery-id>] --scope <scope-json> [--evidence <evidence-id>] --confirm
 ```
 
 - CLI 是接口设计，不表示命令已存在。平台写、生产/恢复 go 必须显式选择 mode；本地管理动作使用专用确认而非滥用 dry/go。
 - 人类敏感命令须验证受信交互终端及展示绑定内容的确认挑战，或宿主提供的经验证人类证明；单有 `--confirm` 或普通进程身份不足以证明 Agent 代表人类。无法建立证明则拒绝敏感动作，不靠 body.actorKind 自报。
 - 无人值守进程只得到显式配置的服务主体权限，不继承本地 owner 的审批、补录、秘密和迁移权限。
-- account verify 是显式只读平台调用；status/config validate 不进行该探测。所有命令结构化输出，失败退出码非0。
+- account verify 与 im probe/listen 是显式只读探测；`status`/`config validate`/`im status`（不带 `--probe`）不进行平台探测。纯查询子命令（`im status`、`migration status`、`backup status/verify`、`recovery inspect`、`task get`）不写入账本；`status` 仅在首次未建主且可写、未退役/只读且未曾撤销本地 owner 的账本上初始化一次本地 owner，之后及处于 `released`、`recovery.phase=readonly`、`readOnly` 或本地 owner 已撤销态时保持零写入。所有命令结构化输出，失败退出码非0。
 
 ## 18. 错误码
 
@@ -1336,10 +1341,10 @@ ApprovalService.decide({approvalId, decision, nonce, mode}, trustedHumanContext)
 - 恢复库包含私人日记/消息元数据等敏感资料，必须采用owner限定访问；离线搬运或共享介质须使用用户管理的加密介质/容器，密钥不随包存放。SHA-256只证明内容一致，不认证任意网络来源；只接受owner指定的可信备份来源。
 - 所有必需文件复制、flush、hash核验完成后，才原子发布完成标记并更新备份目录索引。部分目录、临时文件、仅有manifest、无法保证持久性的复制确认都不能标为verified。按能力记录目录同步及介质耐久性限制，不宣称rename等于跨故障域保证。
 - 每个完成点即时verify；启用策略期间至少每日复查最近有效ledger/full的必需文件摘要，完成一次隔离恢复演练后才标记restoreTested。保存lastVerifiedCutAt、lastBackupError、metadata/full覆盖、演练时间及RPO/RTO实测。
-- 清理使用明确计划并重新检查引用，按tier分别保底：不得删除最后一个有效账本恢复点（可由full承担）或最后一个有效full点，哪怕它们超出最近/日/周保留集合；也不能删除故障调查固定点、未完成恢复引用或尚需的共享对象。若从未有有效full，必须报告媒体未受完整保护，不能用ledger数量代替。
+- 清理使用明确计划并重新检查引用，按tier分别保底：不得删除最后一个有效账本恢复点（可由full承担）或最后一个有效full点，哪怕它们超出最近/日/周保留集合；也不能删除故障调查固定点、未完成恢复引用或尚需的共享对象。若从未有有效full，必须报告媒体未受完整保护，不能用ledger数量代替。对 `failed` 失败尝试点支持按最近保留条数（默认最近 10 条，`keepFailedRecent`）或按天数（`keepFailedDays`）及 `--failed-only` 纳入同一计划清理，并同步清理残留临时/孤儿目录与账本 `state.backups` 记录。
 - prune必须验证删除后的账本与媒体覆盖，不只检查是否还有ledger；即使full已超24小时目标，也保留最后可用full并报告过期，直至新的full验证通过。容量不足拒绝新备份/报告degraded，不先删唯一好备份腾空间，不自动删除业务源素材或原始证据。
 
-- 状态分别报告账本与媒体覆盖：`status/ageMs/maxPointAgeMinutes` 与 `mediaStatus/fullAgeMs/fullMaxAgeHours/mediaUnprotectedReason`。full 超龄为 degraded/full_recovery_point_stale；新 ledger 可以保护账本，但不能洗白媒体过期，最后可用 full 继续保留。
+- 状态分别报告账本与媒体覆盖：`status/ageMs/maxPointAgeMinutes` 与 `mediaStatus/fullAgeMs/fullMaxAgeHours/mediaUnprotectedReason`；`status.points` 区分 `{ total, verified, failed, invalid }`。full 超龄为 degraded/full_recovery_point_stale；新 ledger 可以保护账本，但不能洗白媒体过期，最后可用 full 继续保留。
 
 ### 27.4 只读恢复与历史分支
 

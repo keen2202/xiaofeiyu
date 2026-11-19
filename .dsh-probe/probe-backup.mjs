@@ -47,13 +47,21 @@ async function runCli(argv) {
 }
 
 const policyFile = path.join(HERE, 'probe-backup-policy.json');
+const verifiedAt = new Date().toISOString();
 await fs.writeFile(policyFile, JSON.stringify({
   schemaVersion: 1,
   scheduleEnabled: false,
   destinationRoot: DEST,
-  failureDomain: 'probe-temp-dir (not independent)',
+  failureDomain: 'probe-temp-dir (synthetic probe attestation)',
+  failureDomainVerification: {
+    independent: true,
+    sourceRoot: DATA_DIR,
+    destinationRoot: DEST,
+    verifiedBy: 'probe-test-verifier',
+    verifiedAt
+  },
   verifiedBy: 'probe-test-verifier',
-  verifiedAt: null,
+  verifiedAt,
   intervalMinutes: 15,
   maxPointAgeMinutes: 20,
   fullIntervalHours: 24,

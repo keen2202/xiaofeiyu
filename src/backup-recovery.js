@@ -37,6 +37,19 @@ export const BACKUP_POLICY_SCHEMA_VERSION = 1;
 export const RECOVERY_SCHEMA_VERSION = 1;
 export const BACKUP_KINDS = Object.freeze(['ledger', 'full']);
 
+export const DEFAULT_KEEP_FAILED_RECENT = 10;
+export const DEFAULT_RETRY_BASE_MS = 2 * 60 * 1000;
+export const DEFAULT_RETRY_MAX_MS = 30 * 60 * 1000;
+export const OPTIONAL_BACKUP_POLICY_KEYS = Object.freeze(['keepFailedRecent', 'keepFailedDays']);
+
+export function computeRetryBackoffMs(
+  attempts,
+  { baseMs = DEFAULT_RETRY_BASE_MS, maxMs = DEFAULT_RETRY_MAX_MS } = {}
+) {
+  const count = Math.max(1, Number.isSafeInteger(attempts) ? attempts : 1);
+  return Math.min(maxMs, baseMs * 2 ** (count - 1));
+}
+
 export const DEFAULT_BACKUP_POLICY = Object.freeze({
   schemaVersion: BACKUP_POLICY_SCHEMA_VERSION,
   scheduleEnabled: false,
@@ -57,7 +70,9 @@ export const DEFAULT_BACKUP_POLICY = Object.freeze({
 
 export function validateBackupPolicy(policy, { dataDir = null, requireDestination = false } = {}) {
   if (!policy || typeof policy !== 'object') throw new AppError('CONFIG_INVALID', 'backup policy must be an object');
-  const unknown = Object.keys(policy).filter((key) => !(key in DEFAULT_BACKUP_POLICY));
+  const unknown = Object.keys(policy).filter(
+    (key) => !(key in DEFAULT_BACKUP_POLICY) && !OPTIONAL_BACKUP_POLICY_KEYS.includes(key)
+  );
   if (unknown.length > 0) throw new AppError('CONFIG_INVALID', 'unknown backup policy keys', { details: { unknown } });
   const merged = { ...DEFAULT_BACKUP_POLICY, ...policy };
   if (merged.schemaVersion !== BACKUP_POLICY_SCHEMA_VERSION) {
@@ -104,6 +119,16 @@ export function validateBackupPolicy(policy, { dataDir = null, requireDestinatio
     throw new AppError('CONFIG_INVALID', 'checkpointTimeoutMs must be 100..60000');
   }
   if (typeof merged.autoPrune !== 'boolean') throw new AppError('CONFIG_INVALID', 'autoPrune must be boolean');
+  if (merged.keepFailedRecent !== undefined && merged.keepFailedRecent !== null) {
+    if (!Number.isSafeInteger(merged.keepFailedRecent) || merged.keepFailedRecent < 0) {
+      throw new AppError('CONFIG_INVALID', 'backup keepFailedRecent must be a non-negative integer');
+    }
+  }
+  if (merged.keepFailedDays !== undefined && merged.keepFailedDays !== null) {
+    if (typeof merged.keepFailedDays !== 'number' || !Number.isFinite(merged.keepFailedDays) || merged.keepFailedDays < 0) {
+      throw new AppError('CONFIG_INVALID', 'backup keepFailedDays must be a non-negative number');
+    }
+  }
   return merged;
 }
 
@@ -351,6 +376,8 @@ export class BackupService {
     humanProof = null,
     prepareCapture = null,
     statfs = null,
+    retryBaseMs = DEFAULT_RETRY_BASE_MS,
+    retryMaxMs = DEFAULT_RETRY_MAX_MS,
     now = () => new Date(),
     hooks = {},
     logger
@@ -364,6 +391,8 @@ export class BackupService {
     this.humanProof = humanProof;
     this.prepareCapture = prepareCapture;
     this.statfs = statfs || ((target) => fsp.statfs(target));
+    this.retryBaseMs = retryBaseMs;
+    this.retryMaxMs = retryMaxMs;
     this.now = now;
     this.hooks = hooks;
     this.logger = logger;
@@ -493,10 +522,29 @@ export class BackupService {
 
   async _readIndex(policy) {
     const file = this._indexFile(policy);
-    if (!(await pathExists(file))) return { schemaVersion: 1, version: 0, backups: {}, updatedAt: null };
+    let raw;
+    try {
+      raw = await fsp.readFile(file, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        if (typeof policy.destinationRoot === 'string' && policy.destinationRoot.startsWith('\\\\')) {
+          try {
+            await fsp.stat(policy.destinationRoot);
+          } catch (rootError) {
+            throw new AppError('BACKUP_INVALID', `backup destination root is unreachable (${rootError?.code || 'UNREACHABLE'})`, {
+              cause: rootError
+            });
+          }
+        }
+        return { schemaVersion: 1, version: 0, backups: {}, updatedAt: null };
+      }
+      throw new AppError('BACKUP_INVALID', `backup index is unavailable (${error?.code || 'READ_ERROR'})`, {
+        cause: error
+      });
+    }
     let index;
     try {
-      index = JSON.parse(await fsp.readFile(file, 'utf8'));
+      index = JSON.parse(raw);
     } catch (error) {
       throw new AppError('BACKUP_INVALID', 'backup index is not valid JSON', { cause: error });
     }
@@ -654,6 +702,47 @@ export class BackupService {
     }
     await this._assertGateForBackup({ allowTargetBootstrap });
     const preCaptureState = await this.store.getSnapshot();
+    const matchingStateEntries = Object.values(preCaptureState.backups || {}).filter(
+      (entry) => entry && (entry.requestId === requestId || entry.baseRequestId === requestId)
+    );
+    for (const entry of matchingStateEntries) {
+      if (entry.kind && entry.kind !== kind) {
+        throw new AppError('IDEMPOTENCY_CONFLICT', 'requestId was used for another backup kind');
+      }
+    }
+    const failedMatches = matchingStateEntries
+      .filter((entry) => entry.status === 'failed')
+      .sort((a, b) =>
+        String(b.lastFailedAt || b.failedAt || b.cutAt || b.startedAt || '').localeCompare(
+          String(a.lastFailedAt || a.failedAt || a.cutAt || a.startedAt || '')
+        )
+      );
+    const latestFailed = failedMatches[0] || null;
+    const priorAttempts = failedMatches.reduce(
+      (max, entry) => Math.max(max, Number.isSafeInteger(entry.attempts) ? entry.attempts : 1),
+      0
+    );
+    const priorFailedIds = failedMatches.map((entry) => entry.backupId);
+    const firstFailedAt = failedMatches.reduce((earliest, entry) => {
+      const ts = entry.firstFailedAt || entry.failedAt || entry.startedAt || entry.cutAt;
+      if (!ts) return earliest;
+      return !earliest || String(ts) < String(earliest) ? ts : earliest;
+    }, null);
+    if (scheduled === true && latestFailed?.nextRetryAt) {
+      const retryAtMs = Date.parse(latestFailed.nextRetryAt);
+      const nowMs = this.now().getTime();
+      if (Number.isFinite(retryAtMs) && nowMs < retryAtMs) {
+        throw new AppError('RATE_LIMITED', 'scheduled backup retry is in backoff window', {
+          details: {
+            requestId,
+            backupId: latestFailed.backupId,
+            attempts: priorAttempts,
+            nextRetryAt: latestFailed.nextRetryAt,
+            remainingMs: retryAtMs - nowMs
+          }
+        });
+      }
+    }
     await this._assertDestinationCapacity(policy, kind, preCaptureState);
     const index = await this._readIndex(policy);
     let effectiveRequestId = requestId;
@@ -709,6 +798,7 @@ export class BackupService {
       draft.backups[backupId] = {
         backupId,
         requestId: effectiveRequestId,
+        ...(effectiveRequestId !== requestId ? { baseRequestId: requestId } : {}),
         kind,
         status: 'capturing',
         cutAt,
@@ -747,6 +837,8 @@ export class BackupService {
     const root = path.join(policy.destinationRoot, 'backups');
     const tmpDir = path.join(policy.destinationRoot, '.tmp', backupId);
     const finalDir = path.join(root, backupId);
+    let publishedDir = false;
+    let publishedToIndex = false;
     try {
       await ensureDir(tmpDir);
       const files = [];
@@ -884,6 +976,7 @@ export class BackupService {
       await this.hooks.beforeBackupPublish?.({ backupId, tmpDir, finalDir });
       await ensureDir(root);
       await renameWithRetry(tmpDir, finalDir);
+      publishedDir = true;
       const verified = await verifyBackupDirectory(finalDir, { now: this.now });
       const indexEntry = {
         backupId,
@@ -916,7 +1009,11 @@ export class BackupService {
         latestIndex.mediaUnprotected = latestIndex.mediaUnprotected === true;
         return latestIndex.backups[backupId];
       });
+      publishedToIndex = true;
       await this.store.transaction(async (draft) => {
+        for (const oldId of priorFailedIds) {
+          delete draft.backups[oldId];
+        }
         draft.backups[backupId] = {
           ...(draft.backups[backupId] || {}),
           status: 'verified',
@@ -927,11 +1024,28 @@ export class BackupService {
       return { ...savedEntry, deduplicated: false, verify: verified };
     } catch (error) {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      if (publishedDir && !publishedToIndex) {
+        await fsp.rm(finalDir, { recursive: true, force: true }).catch(() => {});
+      }
+      const failedAt = nowIso(this.now);
+      const attempts = priorAttempts + 1;
+      const cadenceMs = (kind === 'full' ? policy.fullIntervalHours * 3600 : policy.intervalMinutes * 60) * 1000;
+      const backoffBaseMs = Math.min(this.retryBaseMs, cadenceMs);
+      const backoffMs = computeRetryBackoffMs(attempts, { baseMs: backoffBaseMs, maxMs: this.retryMaxMs });
+      const nextRetryAt = scheduled === true ? new Date(this.now().getTime() + backoffMs).toISOString() : null;
       await this.store.transaction(async (draft) => {
         if (draft.checkpointFence?.backupId === backupId) draft.checkpointFence = null;
+        for (const oldId of priorFailedIds) {
+          delete draft.backups[oldId];
+        }
         draft.backups[backupId] = {
           ...(draft.backups[backupId] || {}),
           status: 'failed',
+          attempts,
+          firstFailedAt: firstFailedAt || failedAt,
+          lastFailedAt: failedAt,
+          failedAt,
+          ...(nextRetryAt ? { nextRetryAt } : {}),
           error: { code: error.code || 'BACKUP_INVALID', message: error.message }
         };
       }).catch(() => {});
@@ -1139,6 +1253,30 @@ export class BackupService {
     return publicResult;
   }
 
+  async _failedRetryMap() {
+    if (!this.store) return new Map();
+    const snapshot = await this.store.getSnapshot().catch(() => null);
+    const map = new Map();
+    for (const entry of Object.values(snapshot?.backups || {})) {
+      if (!entry || entry.status !== 'failed') continue;
+      const key = entry.baseRequestId || entry.requestId;
+      if (!key) continue;
+      const retryAtMs = Date.parse(entry.nextRetryAt || '');
+      const attempts = Number.isSafeInteger(entry.attempts) ? entry.attempts : 1;
+      const prev = map.get(key);
+      if (!prev || (Number.isFinite(retryAtMs) && retryAtMs > prev.nextRetryAtMs) || attempts > prev.attempts) {
+        map.set(key, {
+          requestId: key,
+          kind: entry.kind,
+          attempts,
+          nextRetryAtMs: Number.isFinite(retryAtMs) ? retryAtMs : 0,
+          nextRetryAt: entry.nextRetryAt || null
+        });
+      }
+    }
+    return map;
+  }
+
   async status() {
     const policy = await this._policy({ required: false });
     if (!policy) {
@@ -1149,23 +1287,49 @@ export class BackupService {
         scheduleEnabled: false
       };
     }
-    const index = await this._readIndex(policy);
-    const points = Object.values(index.backups)
-      .filter((entry) => ['verified', 'invalid', 'failed'].includes(entry.status))
+    let index;
+    let destinationAvailable = true;
+    let destinationError = null;
+    try {
+      index = await this._readIndex(policy);
+    } catch (error) {
+      destinationAvailable = false;
+      destinationError = { code: error.code || 'BACKUP_INVALID', message: error.message };
+      index = { schemaVersion: 1, version: 0, backups: {}, updatedAt: null };
+    }
+    const snapshot = this.store ? await this.store.getSnapshot().catch(() => null) : null;
+    const indexEntries = Object.values(index.backups || {});
+    const verifiedPoints = indexEntries
+      .filter((entry) => entry.status === 'verified')
       .sort((a, b) => String(b.cutAt).localeCompare(String(a.cutAt)));
-    const latest = points.find((entry) => entry.status === 'verified') || null;
-    const latestFull = points.find((entry) => entry.status === 'verified' && entry.kind === 'full') || null;
+    const invalidPoints = indexEntries.filter((entry) => entry.status === 'invalid');
+    const seenIds = new Set(indexEntries.map((entry) => entry.backupId));
+    const failedPoints = [
+      ...indexEntries.filter((entry) => entry.status === 'failed'),
+      ...Object.values(snapshot?.backups || {}).filter(
+        (entry) => entry && entry.status === 'failed' && !seenIds.has(entry.backupId)
+      )
+    ];
+    const latest = verifiedPoints[0] || null;
+    const latestFull = verifiedPoints.find((entry) => entry.kind === 'full') || null;
     return {
       configured: true,
       scheduleEnabled: policy.scheduleEnabled,
       destinationConfigured: true,
+      destinationAvailable,
+      ...(destinationError ? { destinationError } : {}),
       failureDomain: policy.failureDomain,
       failureDomainVerifiedBy: policy.verifiedBy,
       intervalMinutes: policy.intervalMinutes,
       maxPointAgeMinutes: policy.maxPointAgeMinutes,
       fullIntervalHours: policy.fullIntervalHours,
       autoPrune: policy.autoPrune,
-      points: points.length,
+      points: {
+        total: verifiedPoints.length + invalidPoints.length + failedPoints.length,
+        verified: verifiedPoints.length,
+        failed: failedPoints.length,
+        invalid: invalidPoints.length
+      },
       latest: latest
         ? {
             backupId: latest.backupId,
@@ -1188,7 +1352,7 @@ export class BackupService {
         : null,
       lastDailyVerifyDate: index.lastDailyVerifyDate || null,
       lastDailyVerifyAt: index.lastDailyVerifyAt || null,
-      lastError: index.lastError || null,
+      lastError: index.lastError || destinationError || null,
       ...this._mediaProtection(latestFull, policy)
     };
   }
@@ -1290,30 +1454,69 @@ export class BackupService {
     return { caseId, backupIds };
   }
 
-  async planPrune() {
+  _resolveFailedRetention(policy, options = {}) {
+    const hasRecentOpt = options.keepFailedRecent !== undefined && options.keepFailedRecent !== null;
+    const hasDaysOpt = options.keepFailedDays !== undefined && options.keepFailedDays !== null;
+    const hasPolicyRecent = policy.keepFailedRecent !== undefined && policy.keepFailedRecent !== null;
+    const hasPolicyDays = policy.keepFailedDays !== undefined && policy.keepFailedDays !== null;
+
+    let keepFailedRecent = hasRecentOpt
+      ? options.keepFailedRecent
+      : hasPolicyRecent
+        ? policy.keepFailedRecent
+        : null;
+    let keepFailedDays = hasDaysOpt
+      ? options.keepFailedDays
+      : hasPolicyDays
+        ? policy.keepFailedDays
+        : null;
+
+    if (keepFailedRecent === null && keepFailedDays === null) {
+      keepFailedRecent = DEFAULT_KEEP_FAILED_RECENT;
+    }
+    if (keepFailedRecent !== null && (!Number.isSafeInteger(keepFailedRecent) || keepFailedRecent < 0)) {
+      throw new AppError('CONFIG_INVALID', 'keepFailedRecent must be a non-negative integer');
+    }
+    if (keepFailedDays !== null && (typeof keepFailedDays !== 'number' || !Number.isFinite(keepFailedDays) || keepFailedDays < 0)) {
+      throw new AppError('CONFIG_INVALID', 'keepFailedDays must be a non-negative number');
+    }
+    return {
+      keepFailedRecent,
+      keepFailedDays,
+      failedOnly: options.failedOnly === true
+    };
+  }
+
+  async planPrune(options = {}) {
     const policy = await this._policy();
+    const retention = this._resolveFailedRetention(policy, options);
     const index = await this._readIndex(policy);
+    const snapshot = this.store ? await this.store.getSnapshot().catch(() => null) : null;
     const verified = Object.values(index.backups)
       .filter((entry) => entry.status === 'verified')
       .sort((a, b) => String(b.cutAt).localeCompare(String(a.cutAt)));
     const keep = new Set();
-    const recent = verified.slice(0, policy.keepRecent);
-    for (const entry of recent) keep.add(entry.backupId);
-    const daily = new Map();
-    for (const entry of verified) {
-      const date = String(entry.cutAt).slice(0, 10);
-      if (!daily.has(date)) daily.set(date, entry);
+    if (retention.failedOnly) {
+      for (const entry of verified) keep.add(entry.backupId);
+    } else {
+      const recent = verified.slice(0, policy.keepRecent);
+      for (const entry of recent) keep.add(entry.backupId);
+      const daily = new Map();
+      for (const entry of verified) {
+        const date = String(entry.cutAt).slice(0, 10);
+        if (!daily.has(date)) daily.set(date, entry);
+      }
+      for (const entry of [...daily.values()].slice(0, policy.keepDaily)) keep.add(entry.backupId);
+      const weekly = new Map();
+      for (const entry of verified) {
+        const date = new Date(entry.cutAt);
+        const first = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+        const week = Math.ceil(((date - first) / 86400000 + first.getUTCDay() + 1) / 7);
+        const key = `${date.getUTCFullYear()}-${week}`;
+        if (!weekly.has(key)) weekly.set(key, entry);
+      }
+      for (const entry of [...weekly.values()].slice(0, policy.keepWeekly)) keep.add(entry.backupId);
     }
-    for (const entry of [...daily.values()].slice(0, policy.keepDaily)) keep.add(entry.backupId);
-    const weekly = new Map();
-    for (const entry of verified) {
-      const date = new Date(entry.cutAt);
-      const first = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
-      const week = Math.ceil(((date - first) / 86400000 + first.getUTCDay() + 1) / 7);
-      const key = `${date.getUTCFullYear()}-${week}`;
-      if (!weekly.has(key)) weekly.set(key, entry);
-    }
-    for (const entry of [...weekly.values()].slice(0, policy.keepWeekly)) keep.add(entry.backupId);
     const lastLedger = verified.find((entry) => entry.kind === 'ledger');
     const lastFull = verified.find((entry) => entry.kind === 'full');
     if (lastLedger) keep.add(lastLedger.backupId);
@@ -1325,24 +1528,77 @@ export class BackupService {
     for (const backupId of activeRefs.backupIds) {
       if (verified.some((entry) => entry.backupId === backupId)) keep.add(backupId);
     }
-    const deleteEntries = verified.filter((entry) => !keep.has(entry.backupId));
+    const deleteVerifiedEntries = retention.failedOnly ? [] : verified.filter((entry) => !keep.has(entry.backupId));
     const retainedFulls = verified.filter((entry) => keep.has(entry.backupId) && entry.kind === 'full');
+
+    const failedById = new Map();
+    for (const entry of Object.values(index.backups || {})) {
+      if (entry && entry.status === 'failed') failedById.set(entry.backupId, entry);
+    }
+    for (const entry of Object.values(snapshot?.backups || {})) {
+      if (entry && entry.status === 'failed' && !index.backups?.[entry.backupId]) {
+        failedById.set(entry.backupId, entry);
+      }
+    }
+    const failedSortKey = (entry) => String(entry.lastFailedAt || entry.failedAt || entry.cutAt || entry.startedAt || '');
+    const failedEntries = [...failedById.values()].sort(
+      (a, b) =>
+        failedSortKey(b).localeCompare(failedSortKey(a)) ||
+        String(b.backupId).localeCompare(String(a.backupId))
+    );
+    const keepFailed = new Set();
+    if (retention.keepFailedRecent !== null && retention.keepFailedRecent > 0) {
+      for (const entry of failedEntries.slice(0, retention.keepFailedRecent)) {
+        keepFailed.add(entry.backupId);
+      }
+    }
+    if (retention.keepFailedDays !== null) {
+      const maxAgeMs = retention.keepFailedDays * 86400 * 1000;
+      const nowMs = this.now().getTime();
+      for (const entry of failedEntries) {
+        const ts = Date.parse(failedSortKey(entry));
+        if (Number.isFinite(ts) && nowMs - ts <= maxAgeMs) {
+          keepFailed.add(entry.backupId);
+        }
+      }
+    }
+    for (const entry of failedEntries) {
+      if (entry.pinned || activeRefs.backupIds.has(entry.backupId)) {
+        keepFailed.add(entry.backupId);
+      }
+    }
+    const deleteFailedEntries = failedEntries.filter((entry) => !keepFailed.has(entry.backupId));
+
     const plan = {
       schemaVersion: 1,
       planId: null,
       createdAt: nowIso(this.now),
       policyRevision: jcsHash(policy),
+      failedRetention: retention,
       keep: [...keep].sort(),
-      delete: deleteEntries.map((entry) => ({
-        backupId: entry.backupId,
-        kind: entry.kind,
-        cutAt: entry.cutAt,
-        cutEventSeq: entry.cutEventSeq
-      })),
+      keepFailed: [...keepFailed].sort(),
+      delete: [
+        ...deleteVerifiedEntries.map((entry) => ({
+          backupId: entry.backupId,
+          kind: entry.kind,
+          status: 'verified',
+          cutAt: entry.cutAt,
+          cutEventSeq: entry.cutEventSeq
+        })),
+        ...deleteFailedEntries.map((entry) => ({
+          backupId: entry.backupId,
+          kind: entry.kind,
+          status: 'failed',
+          requestId: entry.requestId || null,
+          cutAt: entry.cutAt || entry.startedAt || null,
+          failedAt: entry.lastFailedAt || entry.failedAt || entry.cutAt || null,
+          cutEventSeq: entry.cutEventSeq ?? null
+        }))
+      ],
       protected: {
         lastLedger: lastLedger?.backupId || null,
         lastFull: lastFull?.backupId || null,
-        pinned: verified.filter((entry) => entry.pinned).map((entry) => entry.backupId),
+        pinned: [...new Set([...verified, ...failedEntries].filter((entry) => entry.pinned).map((entry) => entry.backupId))],
         recoveryCaseId: activeRefs.caseId,
         recoveryPins: [...activeRefs.backupIds].sort()
       },
@@ -1355,7 +1611,9 @@ export class BackupService {
     plan.planId = sha256Hex(
       JSON.stringify({
         policyRevision: plan.policyRevision,
+        failedRetention: plan.failedRetention,
         keep: plan.keep,
+        keepFailed: plan.keepFailed,
         delete: plan.delete,
         protected: plan.protected,
         mediaAfterPrune: plan.mediaAfterPrune
@@ -1375,16 +1633,18 @@ export class BackupService {
     const planFile = path.join(planDir, `${planId}.json`);
     if (!(await pathExists(planFile))) throw new AppError('BACKUP_INVALID', 'prune plan not found');
     const plan = JSON.parse(await fsp.readFile(planFile, 'utf8'));
-    const recomputed = await this.planPrune();
+    const recomputed = await this.planPrune(plan.failedRetention || {});
     if (recomputed.planId !== planId) {
       throw new AppError('BACKUP_INVALID', 'prune plan is stale; re-plan before deleting');
     }
-    return this._mutateIndex(policy, async (index) => {
+    const indexResult = await this._mutateIndex(policy, async (index) => {
       const activePins = new Set(plan.protected.recoveryPins || recomputed.protected.recoveryPins || []);
       const deleted = [];
+      const deletedVerified = [];
+      const deletedFailed = [];
+      const statePruneIds = [];
       for (const entry of plan.delete) {
-        const backup = index.backups[entry.backupId];
-        if (!backup || backup.status !== 'verified') continue;
+        const expectedStatus = entry.status || 'verified';
         if (entry.backupId === plan.protected.lastFull || entry.backupId === plan.protected.lastLedger) {
           throw new AppError('BACKUP_INVALID', 'prune plan attempted to delete a protected last point');
         }
@@ -1395,9 +1655,28 @@ export class BackupService {
         if (!ensureWithin(path.join(policy.destinationRoot, 'backups'), dir)) {
           throw new AppError('BACKUP_INVALID', 'prune target escapes the backup root');
         }
-        await fsp.rm(dir, { recursive: true, force: true });
-        delete index.backups[entry.backupId];
-        deleted.push(entry.backupId);
+        if (expectedStatus === 'verified') {
+          const backup = index.backups[entry.backupId];
+          if (!backup || backup.status !== 'verified') continue;
+          await fsp.rm(dir, { recursive: true, force: true });
+          delete index.backups[entry.backupId];
+          deleted.push(entry.backupId);
+          deletedVerified.push(entry.backupId);
+          statePruneIds.push(entry.backupId);
+        } else if (expectedStatus === 'failed') {
+          const indexBackup = index.backups[entry.backupId];
+          if (indexBackup && indexBackup.status !== 'failed') continue;
+          const tmpEntryDir = path.join(policy.destinationRoot, '.tmp', entry.backupId);
+          if (!ensureWithin(path.join(policy.destinationRoot, '.tmp'), tmpEntryDir)) {
+            throw new AppError('BACKUP_INVALID', 'prune target escapes the backup root');
+          }
+          await fsp.rm(dir, { recursive: true, force: true });
+          await fsp.rm(tmpEntryDir, { recursive: true, force: true });
+          if (indexBackup) delete index.backups[entry.backupId];
+          deleted.push(entry.backupId);
+          deletedFailed.push(entry.backupId);
+          statePruneIds.push(entry.backupId);
+        }
       }
       const remainingVerified = Object.values(index.backups).filter((entry) => entry.status === 'verified');
       const retainedFulls = remainingVerified.filter((entry) => entry.kind === 'full');
@@ -1406,8 +1685,12 @@ export class BackupService {
       index.mediaUnprotectedReason = mediaUnprotected ? 'no_verified_full_recovery_point' : null;
       return {
         deleted,
+        deletedVerified,
+        deletedFailed,
+        statePruneIds,
         planId,
         kept: plan.keep.length,
+        keptFailed: (plan.keepFailed || []).length,
         mediaCoverage: {
           fullRetained: retainedFulls.length > 0,
           retainedFullIds: retainedFulls.map((entry) => entry.backupId),
@@ -1415,6 +1698,31 @@ export class BackupService {
         }
       };
     });
+    if (this.store && !this.store.readOnly && indexResult.statePruneIds.length > 0) {
+      await this.store.transaction(async (draft, tx) => {
+        let removedFromState = 0;
+        for (const backupId of indexResult.statePruneIds) {
+          if (draft.backups?.[backupId]) {
+            delete draft.backups[backupId];
+            removedFromState += 1;
+          }
+        }
+        if (removedFromState > 0) {
+          tx.appendEvent({
+            type: 'backup.pruned',
+            actor: humanContext?.principal?.id || 'local_human',
+            payload: {
+              planId,
+              deletedVerified: indexResult.deletedVerified.length,
+              deletedFailed: indexResult.deletedFailed.length,
+              removedFromState
+            }
+          });
+        }
+      });
+    }
+    const { statePruneIds: _statePruneIds, ...publicResult } = indexResult;
+    return publicResult;
   }
 }
 
@@ -1428,7 +1736,9 @@ export class BackupScheduler {
     policyService,
     now = () => new Date(),
     logger,
-    tickMs = 60000
+    tickMs = 60000,
+    retryBaseMs = DEFAULT_RETRY_BASE_MS,
+    retryMaxMs = DEFAULT_RETRY_MAX_MS
   } = {}) {
     if (!backupService || !policyService) {
       throw new AppError('CONFIG_INVALID', 'backup scheduler requires backup and policy services');
@@ -1441,12 +1751,16 @@ export class BackupScheduler {
     this.now = now;
     this.logger = logger;
     this.tickMs = tickMs;
+    this.retryBaseMs = retryBaseMs;
+    this.retryMaxMs = retryMaxMs;
     this.timer = null;
     this.started = false;
     this._tickPromise = null;
     this.lastTickAt = null;
     this.lastTickResult = null;
     this.lastError = null;
+    this._retryState = new Map();
+    this._destinationBackoff = null;
   }
 
   async _policy() {
@@ -1507,7 +1821,13 @@ export class BackupScheduler {
       lastTickAt: this.lastTickAt,
       lastTickResult: this.lastTickResult,
       lastError: this.lastError,
-      policyError
+      policyError,
+      pendingRetries: [...this._retryState.values()].map((entry) => ({
+        kind: entry.kind,
+        requestId: entry.requestId,
+        attempts: entry.attempts,
+        nextRetryAt: new Date(entry.nextRetryAtMs).toISOString()
+      }))
     };
   }
 
@@ -1530,27 +1850,96 @@ export class BackupScheduler {
     return this._tickPromise;
   }
 
+  _clearKindRetryState(kind) {
+    for (const key of this._retryState.keys()) {
+      if (key.startsWith(`${kind}:`)) this._retryState.delete(key);
+    }
+  }
+
   async _runTick() {
     const startedAt = nowIso(this.now);
     this.lastTickAt = startedAt;
     const policy = await this._policy();
     if (!policy || policy.scheduleEnabled !== true) {
-      this.lastTickResult = { skipped: true, reason: 'schedule_disabled', ran: [], errors: [] };
+      this.lastTickResult = { skipped: true, reason: 'schedule_disabled', ran: [], deferred: [], errors: [] };
       return this.lastTickResult;
     }
     const nowMs = this.now().getTime();
     const intervalMs = policy.intervalMinutes * 60 * 1000;
     const fullMs = policy.fullIntervalHours * 60 * 60 * 1000;
     const status = await this.backupService.status();
+    const ran = [];
+    const deferred = [];
+    const errors = [];
+
+    if (status.destinationAvailable === false) {
+      if (this._destinationBackoff && nowMs < this._destinationBackoff.nextRetryAtMs) {
+        deferred.push({
+          kind: 'destination',
+          requestId: null,
+          attempts: this._destinationBackoff.attempts,
+          nextRetryAt: new Date(this._destinationBackoff.nextRetryAtMs).toISOString(),
+          remainingMs: this._destinationBackoff.nextRetryAtMs - nowMs,
+          reason: 'retry_backoff'
+        });
+      } else {
+        const attempts = (this._destinationBackoff?.attempts || 0) + 1;
+        const backoffMs = computeRetryBackoffMs(attempts, {
+          baseMs: Math.min(this.retryBaseMs, intervalMs),
+          maxMs: this.retryMaxMs
+        });
+        this._destinationBackoff = {
+          attempts,
+          nextRetryAtMs: nowMs + backoffMs
+        };
+        const entry = {
+          kind: 'destination',
+          code: status.destinationError?.code || 'BACKUP_INVALID',
+          message: status.destinationError?.message || 'backup destination is unavailable'
+        };
+        errors.push(entry);
+        this.lastError = entry;
+      }
+      const result = {
+        skipped: false,
+        ran,
+        deferred,
+        verify: null,
+        errors,
+        tickAt: startedAt,
+        finishedAt: nowIso(this.now)
+      };
+      this.lastTickResult = result;
+      return result;
+    }
+    this._destinationBackoff = null;
+
     const latest = status.latest;
     const latestFull = status.latestFull;
     const dueLedger = !latest || nowMs - Date.parse(latest.cutAt) >= intervalMs;
     const dueFull = !latestFull || nowMs - Date.parse(latestFull.cutAt) >= fullMs;
-    const ran = [];
-    const errors = [];
-    const run = async (kind, requestId) => {
+    const persistedRetries = (await this.backupService._failedRetryMap?.().catch(() => null)) || new Map();
+
+    const run = async (kind, requestId, cadenceMs) => {
+      const key = `${kind}:${requestId}`;
+      const mem = this._retryState.get(key);
+      const persisted = persistedRetries.get(requestId);
+      const prevAttempts = Math.max(mem?.attempts || 0, persisted?.attempts || 0);
+      const nextRetryAtMs = Math.max(mem?.nextRetryAtMs || 0, persisted?.nextRetryAtMs || 0);
+      if (nextRetryAtMs > nowMs) {
+        deferred.push({
+          kind,
+          requestId,
+          attempts: prevAttempts,
+          nextRetryAt: new Date(nextRetryAtMs).toISOString(),
+          remainingMs: nextRetryAtMs - nowMs,
+          reason: 'retry_backoff'
+        });
+        return null;
+      }
       try {
         const record = await this.backupService.createScheduled({ kind, requestId });
+        this._clearKindRetryState(kind);
         ran.push({
           kind,
           backupId: record.backupId,
@@ -1559,17 +1948,37 @@ export class BackupScheduler {
         });
         return record;
       } catch (error) {
-        const entry = { kind, requestId, code: error.code || 'BACKUP_INVALID', message: error.message };
+        if (error.code === 'RATE_LIMITED' && error.details?.nextRetryAt) {
+          const retryMs = Date.parse(error.details.nextRetryAt);
+          const attempts = Number.isSafeInteger(error.details.attempts) ? error.details.attempts : prevAttempts || 1;
+          if (Number.isFinite(retryMs)) {
+            this._retryState.set(key, { kind, requestId, attempts, nextRetryAtMs: retryMs });
+            deferred.push({
+              kind,
+              requestId,
+              attempts,
+              nextRetryAt: error.details.nextRetryAt,
+              remainingMs: Math.max(0, retryMs - nowMs),
+              reason: 'retry_backoff'
+            });
+            return null;
+          }
+        }
+        const attempts = prevAttempts + 1;
+        const backoffBaseMs = Math.min(this.retryBaseMs, cadenceMs);
+        const backoffMs = computeRetryBackoffMs(attempts, { baseMs: backoffBaseMs, maxMs: this.retryMaxMs });
+        this._retryState.set(key, { kind, requestId, attempts, nextRetryAtMs: nowMs + backoffMs });
+        const entry = { kind, requestId, attempts, code: error.code || 'BACKUP_INVALID', message: error.message };
         errors.push(entry);
         this.lastError = entry;
         return null;
       }
     };
     if (dueLedger) {
-      await run('ledger', this._requestId('ledger', latest, intervalMs, nowMs));
+      await run('ledger', this._requestId('ledger', latest, intervalMs, nowMs), intervalMs);
     }
     if (dueFull) {
-      await run('full', this._requestId('full', latestFull, fullMs, nowMs));
+      await run('full', this._requestId('full', latestFull, fullMs, nowMs), fullMs);
     }
     let verify = null;
     try {
@@ -1582,6 +1991,7 @@ export class BackupScheduler {
     const result = {
       skipped: false,
       ran,
+      deferred,
       verify,
       errors,
       tickAt: startedAt,

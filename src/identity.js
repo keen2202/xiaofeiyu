@@ -120,7 +120,9 @@ export class IdentityService {
 
   /**
    * Pure read-only lookup of the local owner principal (no store write).
-   * Used by CLI status so a status read never mutates the ledger (FIX_PLAN I11).
+   * Used by CLI read/inspection paths and repeated status calls so they never
+   * mutate the ledger (FIX_PLAN I11); initial active-ledger bootstrap is gated
+   * separately by CLI `localOwner`.
    */
   findLocalOwner(state) {
     for (const principal of Object.values(state?.principals || {})) {
