@@ -104,12 +104,23 @@ node cli.mjs config update --file doc\report\scheduler-enable-2026-11-20.patch.j
 ## 6. 测试证据（2026-11-20）
 
 - 语法检查：`node scripts/check.mjs` → **115 文件通过**。
-- 新增回归：`node --test --test-isolation=none test\scheduler-control.test.js test\coordinator.test.js` → **13 项全通过**。
-- 全量（沙箱内，因官方 runner 的 IPC spawn 被拒而使用 `--test-isolation=none`）：**446 项 / 439 通过 / 5 失败 / 2 skip**。5 项失败均为既有沙箱 `spawn EPERM`（`local-execution` ×4、`publisher` ×1），2 项 skip 为 Windows 符号链接权限，与代码改动无关；改动前基线为 436 项 / 429 通过 / 5 失败 / 2 skip。
+- 新增回归：调度入口 13 项（`scheduler-control.test.js` + `coordinator.test.js`）与 F17 字幕 URL 2 项（`bilibili.test.js`）全部通过。
+- 全量（沙箱内，因官方 runner 的 IPC spawn 被拒而使用 `--test-isolation=none`）：**448 项 / 441 通过 / 5 失败 / 2 skip**。5 项失败均为既有沙箱 `spawn EPERM`（`local-execution` ×4、`publisher` ×1），2 项 skip 为 Windows 符号链接权限，与代码改动无关；改动前基线为 436 项 / 429 通过 / 5 失败 / 2 skip。
 - 官方入口 `node scripts/run-tests.mjs` 仍需在完整权限终端复跑归档（DSH 沙箱禁止 Node 测试运行器的 IPC 子进程）。
 
-## 7. 未完成 / 边界
+## 7. 首轮真实运行与 F17（2026-11-20）
 
-- 生产实例仍未执行上述两条命令，当前定时业务保持关闭；`bili_unified_status` 会继续显示 `schedulerDisabledByInstance=true`。
-- 启用后首次 `browse` 轮次会在下一个 tick 触发（`browseLastRunAt` 早于 6 小时间隔）；真实评论/DM 仍需各自审批或显式配置。
+- **启用完成**：owner 于 `03:04:50Z` 提交 config（v14/v15，scheduler/browse/diary 开、DM 关），`03:05:30Z` 完成 `instance enable-scheduler`（`scheduler.enable.prepared` + `scheduler.enabled`），重启后 `components.coordinator.scheduler=true`、`schedulerDisabledByInstance=false`。
+- **首轮 browse（03:09Z，trigger=scheduler）**：discovered 30、selected 0、failed 21、skipped 9；21 条失败全部为 `BILI_API_ERROR` + `subtitle retrieval failed`，候选进入 6 小时失败冷却。同日 `03:11Z` diary 重建成功（`diary_f1a6a4b6…`，revision 1）。
+- **F17 根因**：B 站 `x/player/v2` 返回的 `subtitle_url` 是协议相对形式 `//aisubtitle.hdslb.com/...`；`isAllowedSubtitleUrl` 直接 `new URL(raw)`（无 base）抛异常，被当作“非允许域名”，21 条带字幕的候选全部失败。该路径此前只有 Mock 测试，未在真实平台走过。
+- **修复**：新增 `normalizeSubtitleUrl`，先把 `//` 补成 `https:` 再解析，仍执行原 host 白名单（`*.bilibili.com`、`*.hdslb.com`、`*.bilivideo.com`）与 HTTPS 校验；下载使用归一化后的绝对 URL。新增 2 项回归：协议相对 URL 接受并以绝对 HTTPS 下载且不带 cookie；外域/非 HTTPS URL 在发起下载前拒绝。
+- **修复验证**：用真实账号 cookie 的只读客户端探针（不写账本）对 3 个真实 BVID 取得字幕 3115 / 1131 / 1110 字符；宿主当前仍加载修复前代码，需再次重启后生效。
+- **并发注意**：手动 `browse --go` 在备份宿主机持锁期间会因 `state.json.lock` 5s 超时失败（`STORE_CORRUPTED: state lock is held by another owner`）；等备份 tick 结束再重试即可，不是数据损坏。
+
+## 8. 未完成 / 边界
+
+- 生产实例已启用并完成首轮定时 browse/diary；F17 修复需宿主再次重启才会加载，重启前下一轮 browse 仍会使用旧代码。
+- F17 修复前失败的 21 个候选带 6 小时失败冷却（`lastFailureAt=2026-11-20T03:11:39Z`），重启后首轮可能仍跳过它们，下一轮起才能重新评估。
+- 手动 `browse --go` 与宿主备份 capture 并发时会遇到 5s 锁超时，需错开或延长等待。
+- 真实评论/DM 仍需各自审批或显式配置；DM 本次已关闭。
 - T22 的带媒体 full/物理介质/真机 RTO、T17.3 生产 TTY 人类证明、T12.2 Manual/External 仍未完成，不因本次启用而改变。

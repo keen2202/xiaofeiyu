@@ -128,6 +128,56 @@ test('subtitles only use allowed HTTPS hosts and never send cookies', async () =
   assert.equal(subtitleCall.headers.cookie, undefined);
 });
 
+test('protocol-relative subtitle URLs are resolved to HTTPS and downloaded without cookies', async () => {
+  const protocolRelative = '//aisubtitle.hdslb.com/bfs/ai_subtitle/prod/1/x.json';
+  const absolute = 'https://aisubtitle.hdslb.com/bfs/ai_subtitle/prod/1/x.json';
+  const fetchImpl = createMockFetch(async (call) => {
+    if (call.url.includes('/player/v2')) {
+      return responseJson({
+        code: 0,
+        data: { subtitle: { subtitles: [{ lan: 'ai-zh', lan_doc: '中文（自动生成）', subtitle_url: protocolRelative }] } }
+      });
+    }
+    if (call.url === absolute) {
+      return responseJson({ body: [{ content: '第一句' }, { content: '第二句' }] });
+    }
+    return responseJson(NAV_WBI);
+  });
+  const client = clientWith(fetchImpl);
+  const subtitle = await client.subtitles({ bvid: 'BV1', cid: 2 });
+  assert.equal(subtitle.text, '第一句\n第二句');
+  assert.equal(subtitle.lang, 'ai-zh');
+  const download = fetchImpl.calls.find((call) => call.url === absolute);
+  assert.ok(download, 'the protocol-relative URL must be fetched as absolute HTTPS');
+  assert.equal(download.headers.cookie, undefined);
+  assert.equal(fetchImpl.calls.some((call) => call.url === protocolRelative), false);
+});
+
+test('subtitle URLs on a foreign host or a non-HTTPS scheme are rejected before any download', async () => {
+  for (const bad of [
+    '//evil.example.com/sub.json',
+    'https://evil.example.com/sub.json',
+    'http://i0.hdslb.com/sub.json'
+  ]) {
+    const fetchImpl = createMockFetch(async (call) => {
+      if (call.url.includes('/player/v2')) {
+        return responseJson({ code: 0, data: { subtitle: { subtitles: [{ lan: 'zh-CN', subtitle_url: bad }] } } });
+      }
+      return responseJson(NAV_WBI);
+    });
+    const client = clientWith(fetchImpl);
+    await assert.rejects(
+      () => client.subtitles({ bvid: 'BV1', cid: 2 }),
+      (error) => error.code === 'BILI_API_ERROR'
+    );
+    assert.equal(
+      fetchImpl.calls.some((call) => !call.url.includes('/player/v2')),
+      false,
+      `no download may start for ${bad}`
+    );
+  }
+});
+
 test('read retries once, write never retries, and non-zero code is not success', async () => {
   let reads = 0;
   const retrying = createMockFetch(async () => {

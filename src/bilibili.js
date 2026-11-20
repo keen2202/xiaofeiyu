@@ -82,20 +82,28 @@ function hostOf(url) {
   }
 }
 
-function isAllowedSubtitleUrl(raw) {
+/**
+ * Bilibili returns protocol-relative subtitle URLs (for example
+ * `//aisubtitle.hdslb.com/...`). Resolve them against HTTPS first, then apply
+ * the same host allowlist as absolute URLs. Anything that is not an allowed
+ * HTTPS host resolves to null and is refused by the caller.
+ */
+function normalizeSubtitleUrl(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  const candidate = raw.startsWith('//') ? `https:${raw}` : raw;
   try {
-    const url = new URL(raw);
-    if (url.protocol !== 'https:') return false;
+    const url = new URL(candidate);
+    if (url.protocol !== 'https:') return null;
     const host = url.hostname.toLowerCase();
-    return (
+    const allowed =
       host === 'bilibili.com' ||
       host.endsWith('.bilibili.com') ||
       host === 'hdslb.com' ||
       host.endsWith('.hdslb.com') ||
-      host.endsWith('.bilivideo.com')
-    );
+      host.endsWith('.bilivideo.com');
+    return allowed ? url.toString() : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -518,18 +526,16 @@ export class BilibiliClient {
       list.find((entry) => String(entry.lan).startsWith('zh')) ||
       list.find((entry) => String(entry.lan).startsWith('ai-zh')) ||
       list[0];
-    if (!preferred?.subtitle_url || !isAllowedSubtitleUrl(preferred.subtitle_url)) {
+    const subtitleUrl = normalizeSubtitleUrl(preferred?.subtitle_url);
+    if (!subtitleUrl) {
       throw new AppError('BILI_API_ERROR', 'subtitle URL is not an allowed HTTPS Bilibili domain');
     }
     let subtitleText;
-    if (preferred.subtitle_url.startsWith('//')) {
-      throw new AppError('BILI_API_ERROR', 'protocol-relative subtitle URLs are rejected');
-    }
     await this._beforeRead();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('subtitle timeout')), this.timeoutMs);
     try {
-      const response = await this.fetchImpl(preferred.subtitle_url, {
+      const response = await this.fetchImpl(subtitleUrl, {
         headers: { accept: 'application/json', 'user-agent': 'dsh-bili-unified' },
         signal: controller.signal
       });
