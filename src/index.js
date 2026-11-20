@@ -21,6 +21,7 @@ import { ProductionModule } from './modules/production.js';
 import { PublisherModule } from './modules/publisher.js';
 import { CommandService } from './command-service.js';
 import { Coordinator } from './coordinator.js';
+import { SchedulerControlService } from './scheduler-control.js';
 import { LocalExecutionBackend } from './adapters/execution/local.js';
 import { BackupPolicyService, BackupService, BackupScheduler, RecoveryService } from './backup-recovery.js';
 import { ensureDir, randomId } from './utils.js';
@@ -145,6 +146,7 @@ export async function createRuntime(options = {}) {
   const taskManager = new TaskManager({ store, now });
   const journal = new EventJournal({ store, dir: paths.journalDir, now, hooks: hooks.journal, logger });
   const identity = new IdentityService({ store, now });
+  const schedulerControl = new SchedulerControlService({ store, configService, now, logger });
   const verifier = humanVerifier || new TtyHumanVerifier({ now });
   const humanProof = new HumanProofService({ verifier });
   const approvalService = new ApprovalService({ store, taskManager, identity, humanProof, now });
@@ -531,6 +533,10 @@ export async function createRuntime(options = {}) {
     Object.values(startupState.approvals || {}).some((approval) => approval.continuation?.status === 'dispatching')) {
     await commandService.recoverInterruptedRequests().catch((error) => logger?.warn?.('command recovery failed', { message: error.message }));
   }
+  // Finish a scheduler re-enable whose instance flag committed but whose audit
+  // event did not (crash window between instance.json and state.json).
+  await schedulerControl.reconcile().catch((error) =>
+    logger?.warn?.('scheduler control reconcile failed', { code: error?.code || null }));
 
   const maintenance = {
     timer: null,
@@ -605,6 +611,7 @@ export async function createRuntime(options = {}) {
     policyService,
     recovery,
     migration,
+    schedulerControl,
     getBackend,
     async bindAccount({ switchAccount = false, principal = null } = {}) {
       const owner = principal || (await store.transaction(async (draft, tx) => identity.ensureLocalOwner(tx)));

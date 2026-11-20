@@ -6,6 +6,7 @@ import { CommentsModule } from '../src/modules/comments.js';
 import { DirectMessagesModule } from '../src/modules/direct-messages.js';
 import { DiaryModule } from '../src/modules/diary.js';
 import { Coordinator } from '../src/coordinator.js';
+import { SchedulerControlService } from '../src/scheduler-control.js';
 
 async function setup({ overrides = {}, candidates = [mockCandidate('BV1')] } = {}) {
   const harness = await createHarness({
@@ -129,6 +130,40 @@ test('scheduler tick runs browse/diary once per configured window', async () => 
     assert.ok(state.cursors.scheduler.browseLastRunAt);
     assert.equal(state.cursors.scheduler.diaryLastDate, '2026-11-07');
     assert.ok(Object.keys(state.diaries).length > 0);
+  } finally {
+    await coordinator.stop();
+    await harness.cleanup();
+  }
+});
+
+test('imported schedulerDisabled blocks the timer until a local owner re-enables it', async () => {
+  const { harness, coordinator } = await setup({
+    overrides: {
+      scheduler: { enabled: true, tickSeconds: 15, browseIntervalMinutes: 60, diaryTime: '23:00' },
+      comments: { enabled: false }
+    }
+  });
+  try {
+    await harness.store.updateInstance((draft) => {
+      draft.schedulerDisabled = true;
+    });
+    const blocked = await coordinator.start();
+    assert.equal(blocked.scheduler, false);
+    assert.equal(blocked.schedulerDisabledByInstance, true);
+    assert.equal(coordinator.timer, null);
+
+    const control = new SchedulerControlService({
+      store: harness.store,
+      configService: harness.configService,
+      now: harness.now
+    });
+    const enabled = await control.enable({ principal: harness.owner });
+    assert.equal(enabled.changed, true);
+
+    await coordinator.stop();
+    const started = await coordinator.start();
+    assert.equal(started.scheduler, true);
+    assert.ok(coordinator.timer);
   } finally {
     await coordinator.stop();
     await harness.cleanup();

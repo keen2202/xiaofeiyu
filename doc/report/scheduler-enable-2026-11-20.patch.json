@@ -1,0 +1,14 @@
+{
+  "scheduler": {
+    "enabled": true
+  },
+  "browse": {
+    "enabled": true
+  },
+  "diary": {
+    "enabled": true
+  },
+  "directMessages": {
+    "enabled": false
+  }
+}

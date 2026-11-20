@@ -193,6 +193,9 @@ const BINDING_LABELS = [
   ['to', 'Recipient'],
   ['platform', 'Platform'],
   ['targetInstanceId', 'Target instance'],
+  ['instanceId', 'Instance'],
+  ['activationRevision', 'Activation revision'],
+  ['schedulerDisabled', 'Scheduler disabled'],
   ['dataDir', 'Data directory'],
   ['file', 'File'],
   ['role', 'Role'],
@@ -319,6 +322,7 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         '',
         'node cli.mjs status | config validate [--config <file>|--data-dir <dir>] | config update --file <json> --confirm',
         'node cli.mjs account verify [--platform bilibili] | account resume --platform bilibili [--note <note>] --confirm',
+        'node cli.mjs instance enable-scheduler [--note <note>] --confirm',
         'node cli.mjs browse --dry|--go | diary --date <date> [--scope <scope>] [--book <book>] [--force]',
         'node cli.mjs comment --draft <json> | approval decide <id> approve|reject [--nonce <nonce>] --confirm --dry|--go',
         'node cli.mjs dm --to <mid> --text <text> --dry|--go',
@@ -591,6 +595,28 @@ export async function main(argv = process.argv.slice(2), io = {}) {
       if (typeof runtime.awaitConfigRefresh === 'function') await runtime.awaitConfigRefresh();
       else await runtime.refreshConfig?.({ config: runtime.configService.get(), previous });
       print(stdout, { updated: true, config: updated });
+      return 0;
+    }
+    if (command[0] === 'instance' && command[1] === 'enable-scheduler') {
+      requireConfirm(flags, 'instance enable-scheduler');
+      if (flags.note === true) throw new CliUsageError('instance enable-scheduler --note requires a value');
+      const service = runtime.schedulerControl;
+      if (!service || typeof service.enable !== 'function') throw waitingFor('SchedulerControlService.enable');
+      const preview = await service.preview();
+      if (preview.alreadyEnabled) {
+        // Close an audit gap left by a crash between instance.json and state.json.
+        await service.reconcile().catch(() => {});
+        print(stdout, { ...preview, enabled: true, changed: false });
+        return 0;
+      }
+      const note = flags.note ? String(flags.note) : null;
+      const context = await humanContext(runtime, {
+        action: 'scheduler.enable',
+        instanceId: preview.instanceId,
+        activationRevision: preview.activationRevision,
+        schedulerDisabled: preview.schedulerDisabled
+      }, { verifyNow: true, io });
+      print(stdout, await service.enable({ principal: context.principal, note }));
       return 0;
     }
     if (command[0] === 'account' && command[1] === 'verify') {

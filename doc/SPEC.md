@@ -2,9 +2,10 @@
 
 - 状态：**架构方向已确认；0.2.1-draft 已在本工作区实现；2026-11-12 当前树回归 417 项、414 通过、0 失败、3 项环境跳过；完整真实环境验收未完成，现状见 TASKS §0**
 - 规范版本：0.2.1-draft
-- 日期：2026-11-06（最近修订：2026-11-12）
+- 日期：2026-11-06（最近修订：2026-11-20）
 - 修订记录：2026-11-05 按 `report/REVIEW_REPORT.md` 完成文档一致性与可执行性修订；2026-11-06 按二次复核收尾测试分类、requestKey与交叉引用；2026-11-09 记录本工作区实现与 P1/P2 修复（离线测试 369 项、367 通过、0 失败、2 skip）；2026-11-11 记录优先级 1–6 整改（F01–F10 修复、当前树 406 项与覆盖率复测、Linux Node 24/22 各 406 项、真实媒体、双向跨 OS 合成迁移、跨机 full 只读恢复），均不改变 GATE-0，也不代表真实外发/独立介质验收完成。
 - 2026-11-12 同步：命令入口当前授权、IM 待重验绑定、通知抑制及仅 IM 迁移重验已整改；证据见 `report/AUTHORITY_FOLLOWUP_2026-11-12.md`，保留此前各轮验收的版本范围。
+- 2026-11-20 同步：补齐 FR-MIG-008 的本地调度启入口 `instance enable-scheduler`（受控 TTY owner 证明；要求实例 active、migration active、recovery normal、owner 与 scheduler 主体已重验且 `scheduler.enabled=true`；写 prepared/enabled 审计事件并清除 `instance.schedulerDisabled`；宿主重启后生效），见 §17.3、§25.4。
 - 设计依据：`DESIGN.md`
 - 实施拆解：`TASKS.md`（0.2.1-draft；新增灾备条款、账本 v3、FR-DR-001～010 与 T20～T22 已同步到任务表）
 
@@ -898,6 +899,7 @@ node cli.mjs operation resolve <id> confirmed|not_sent [--receipt <json-file>] [
 node cli.mjs operation cancel <id> --reason <text> [--evidence <json-file>] --confirm
 node cli.mjs outbox resolve <outbox-id> confirmed|not_sent [--receipt <json-file>] [--note <note>] --confirm
 node cli.mjs account resume --platform bilibili [--note <note>] --confirm
+node cli.mjs instance enable-scheduler [--note <note>] --confirm
 node cli.mjs im bind --file <binding-json> --confirm
 node cli.mjs im revoke <binding-id> --confirm
 node cli.mjs im probe [--config <file>|--data-dir <dir>]
@@ -933,6 +935,7 @@ node cli.mjs recovery authorize [<recovery-id>|--id <recovery-id>] --scope <scop
 - 人类敏感命令须验证受信交互终端及展示绑定内容的确认挑战，或宿主提供的经验证人类证明；单有 `--confirm` 或普通进程身份不足以证明 Agent 代表人类。无法建立证明则拒绝敏感动作，不靠 body.actorKind 自报。
 - 无人值守进程只得到显式配置的服务主体权限，不继承本地 owner 的审批、补录、秘密和迁移权限。
 - account verify 与 im probe/listen 是显式只读探测；`status`/`config validate`/`im status`（不带 `--probe`）不进行平台探测。纯查询子命令（`im status`、`migration status`、`backup status/verify`、`recovery inspect`、`task get`）不写入账本；`status` 仅在首次未建主且可写、未退役/只读且未曾撤销本地 owner 的账本上初始化一次本地 owner，之后及处于 `released`、`recovery.phase=readonly`、`readOnly` 或本地 owner 已撤销态时保持零写入。所有命令结构化输出，失败退出码非0。
+- `instance enable-scheduler` 仅用于迁移/恢复导入后由本地 owner 显式恢复内置调度：要求 `scheduler.enabled=true`、实例 `active`、migration `active`、recovery `normal`，且本地 owner 与 scheduler 服务主体均已完成重验；需受控 TTY 人类证明，写 `scheduler.enable.prepared`/`scheduler.enabled` 审计事件并清除 `instance.schedulerDisabled`。宿主只在启动时决定定时器，故重启后生效；该命令不恢复旧任务、旧审批、旧 outbox，也不授予任何平台能力。
 
 ## 18. 错误码
 
@@ -1282,7 +1285,7 @@ ApprovalService.decide({approvalId, decision, nonce, mode}, trustedHumanContext)
 
 ### 25.4 恢复、回滚与不自动重放
 
-- `FR-MIG-008`：激活不自动重投旧queued/running任务、旧审批或旧outbox。旧任务置migrationHold，只有受信人类明确resume/重新批准后恢复安全阶段；unknown必须先核查。scheduler仍关闭，需另行本地启用。
+- `FR-MIG-008`：激活不自动重投旧queued/running任务、旧审批或旧outbox。旧任务置migrationHold，只有受信人类明确resume/重新批准后恢复安全阶段；unknown必须先核查。scheduler仍关闭，需另行本地启用。本地启用入口为 `instance enable-scheduler`（受控 TTY owner 证明；要求 `scheduler.enabled=true`、实例 active、migration active、recovery normal 且 owner 与 scheduler 主体已重验；宿主重启后生效），不得通过普通配置或直接改 `instance.json` 绕过。
 - 旧通知恢复前重新验证受众及通道送达语义；unknown送达不能盲重发。旧执行instance/PID仅审计，不按目标机器PID解释；断电/中途渲染只恢复持久阶段产物。
 - `FR-MIG-009`：release前只能通过 `migration abort` 进入aborted并作废封存包及激活资格。source release后不提供普通config开关解除retired；无论目标是否已激活，均先以`migration disable-target`持久禁用目标及原票据，再以`migration rollback`创建反向migrationId。最新账本位置是目标当前数据目录：已激活时包含激活后的新提交；未激活时为已导入快照及其后续核查记录，绝不能直接重启源端旧备份。无法取得目标状态/最新账本时普通迁移流程保持阻塞。
 - 发生真实数据损失时，可转§27的独立灾备流程建立只读副本和缺口记录；这不是解除retired的例外或伪造最新账本。开放外部写入仍须证明旧写者隔离、核查不确定区间并逐scope重新授权。

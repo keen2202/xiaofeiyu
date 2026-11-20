@@ -646,7 +646,8 @@ export class CommandService {
       instance: {
         status: instance.status,
         activationRevision: instance.activationRevision,
-        capabilities: instance.allowedCapabilities
+        capabilities: instance.allowedCapabilities,
+        schedulerDisabled: instance.schedulerDisabled === true
       },
       migration: { phase: state.migration.phase, id: state.migration.id },
       recovery: { phase: state.recovery.phase, revision: state.recovery.revision, holds: state.recovery.holds.length },
