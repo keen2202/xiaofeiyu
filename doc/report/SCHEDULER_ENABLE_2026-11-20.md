@@ -108,19 +108,21 @@ node cli.mjs config update --file doc\report\scheduler-enable-2026-11-20.patch.j
 - 全量（沙箱内，因官方 runner 的 IPC spawn 被拒而使用 `--test-isolation=none`）：**448 项 / 441 通过 / 5 失败 / 2 skip**。5 项失败均为既有沙箱 `spawn EPERM`（`local-execution` ×4、`publisher` ×1），2 项 skip 为 Windows 符号链接权限，与代码改动无关；改动前基线为 436 项 / 429 通过 / 5 失败 / 2 skip。
 - 官方入口 `node scripts/run-tests.mjs` 仍需在完整权限终端复跑归档（DSH 沙箱禁止 Node 测试运行器的 IPC 子进程）。
 
-## 7. 首轮真实运行与 F17（2026-11-20）
+## 7. 真实运行、F17 与迁移 hold 收尾（2026-11-20）
 
 - **启用完成**：owner 于 `03:04:50Z` 提交 config（v14/v15，scheduler/browse/diary 开、DM 关），`03:05:30Z` 完成 `instance enable-scheduler`（`scheduler.enable.prepared` + `scheduler.enabled`），重启后 `components.coordinator.scheduler=true`、`schedulerDisabledByInstance=false`。
 - **首轮 browse（03:09Z，trigger=scheduler）**：discovered 30、selected 0、failed 21、skipped 9；21 条失败全部为 `BILI_API_ERROR` + `subtitle retrieval failed`，候选进入 6 小时失败冷却。同日 `03:11Z` diary 重建成功（`diary_f1a6a4b6…`，revision 1）。
 - **F17 根因**：B 站 `x/player/v2` 返回的 `subtitle_url` 是协议相对形式 `//aisubtitle.hdslb.com/...`；`isAllowedSubtitleUrl` 直接 `new URL(raw)`（无 base）抛异常，被当作“非允许域名”，21 条带字幕的候选全部失败。该路径此前只有 Mock 测试，未在真实平台走过。
 - **修复**：新增 `normalizeSubtitleUrl`，先把 `//` 补成 `https:` 再解析，仍执行原 host 白名单（`*.bilibili.com`、`*.hdslb.com`、`*.bilivideo.com`）与 HTTPS 校验；下载使用归一化后的绝对 URL。新增 2 项回归：协议相对 URL 接受并以绝对 HTTPS 下载且不带 cookie；外域/非 HTTPS URL 在发起下载前拒绝。
-- **修复验证**：用真实账号 cookie 的只读客户端探针（不写账本）对 3 个真实 BVID 取得字幕 3115 / 1131 / 1110 字符；宿主当前仍加载修复前代码，需再次重启后生效。
+- **修复验证**：用真实账号 cookie 的只读客户端探针（不写账本）对 3 个真实 BVID 取得字幕 3115 / 1131 / 1110 字符；宿主重启后已加载修复。
+- **第二轮真实 browse（09:12Z，修复加载后，宿主 13:43 重启）**：discovered 30、selected **3**（`BV14uWC6bEz2` / `BV1vZs86GEgG` / `BV1TCsm61EM8`）、failed **1**（`BV1wLs465EWe`；只读复测 10,539 字符，属偶发）、skipped 20（`below_min_score` 14、`insufficient_subtitle` 5、`too_long` 1）；comments 因 `AGENT_DISABLED` 跳过，任务 partial 已结算。首轮 21 条字幕失败降至 1 条，F17 修复确认生效。
+- **迁移 hold 收尾（09:17Z）**：owner 以 TTY 释放 `hold_migration_task_db1e…`、`hold_migration_task_4b52…`、`hold_migration_task_15f7…`，三条 `task.hold.released` 事件齐全；三个 failed 任务补 `finishedAt` 并 settled，`unsettled` 3→0。未执行 `task resume`：两条 DM 正文是 `hello`（且 DM 已关闭），评论正文是 `T12.1 approval-loop test`，重发只会产生测试外发。
 - **并发注意**：手动 `browse --go` 在备份宿主机持锁期间会因 `state.json.lock` 5s 超时失败（`STORE_CORRUPTED: state lock is held by another owner`）；等备份 tick 结束再重试即可，不是数据损坏。
 
 ## 8. 未完成 / 边界
 
-- 生产实例已启用并完成首轮定时 browse/diary；F17 修复需宿主再次重启才会加载，重启前下一轮 browse 仍会使用旧代码。
-- F17 修复前失败的 21 个候选带 6 小时失败冷却（`lastFailureAt=2026-11-20T03:11:39Z`），重启后首轮可能仍跳过它们，下一轮起才能重新评估。
+- 生产实例已启用并完成两轮定时 browse/diary；F17 修复已加载（宿主 13:43 重启）。
+- 第二轮仅剩 1 条偶发字幕失败（`BV1wLs465EWe`，6 小时冷却至约 23:12），只读复测可正常取得字幕。
 - 手动 `browse --go` 与宿主备份 capture 并发时会遇到 5s 锁超时，需错开或延长等待。
 - 真实评论/DM 仍需各自审批或显式配置；DM 本次已关闭。
 - T22 的带媒体 full/物理介质/真机 RTO、T17.3 生产 TTY 人类证明、T12.2 Manual/External 仍未完成，不因本次启用而改变。
