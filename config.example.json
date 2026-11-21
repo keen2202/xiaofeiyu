@@ -120,6 +120,58 @@
     "timeoutMs": 60000,
     "persona": ""
   },
+  "conversation": {
+    "enabled": false,
+    "maxReplyChars": 500,
+    "maxTokens": 300,
+    "maxContextTurns": 6,
+    "contextTtlSec": 1800,
+    "im": {
+      "enabled": false,
+      "replyTimeoutMs": 30000,
+      "minGapMs": 1500,
+      "maxPerHour": 60,
+      "maxPerDay": 300,
+      "privateOnly": true,
+      "allowMemoryHints": true
+    },
+    "bilibili": {
+      "enabled": false,
+      "pollIntervalMinutes": 5,
+      "maxMessageAgeSec": 86400,
+      "dm": {
+        "enabled": false,
+        "whitelistOnly": true,
+        "maxPerRound": 1,
+        "minChars": 4,
+        "necessityMode": "strict",
+        "maxReplyChars": 200,
+        "maxTokens": 120,
+        "ignorePatterns": []
+      },
+      "comments": {
+        "enabled": false,
+        "sources": ["reply", "at"],
+        "maxPerRound": 1,
+        "minChars": 6,
+        "necessityMode": "strict",
+        "maxReplyChars": 180,
+        "maxTokens": 120,
+        "ignorePatterns": []
+      }
+    }
+  },
+  "memory": {
+    "enabled": false,
+    "defaultPreferenceTtlDays": 90,
+    "maxEntries": 2000,
+    "maxEntryBytes": 4096,
+    "maxRetrieved": 8,
+    "experienceMinConfidence": 0.6,
+    "allowModelExperienceWrite": false,
+    "allowRawTranscript": false,
+    "includePrivateInFullBackup": true
+  },
   "rateLimit": {
     "minGapMs": 1500,
     "writeGapMs": 120000,

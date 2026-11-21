@@ -47,6 +47,18 @@ const BOOLEAN_FIELDS = [
   ['publishing', 'requireApproval'],
   ['publishing', 'external', 'successJson'],
   ['agent', 'enabled'],
+  ['conversation', 'enabled'],
+  ['conversation', 'im', 'enabled'],
+  ['conversation', 'im', 'privateOnly'],
+  ['conversation', 'im', 'allowMemoryHints'],
+  ['conversation', 'bilibili', 'enabled'],
+  ['conversation', 'bilibili', 'dm', 'enabled'],
+  ['conversation', 'bilibili', 'dm', 'whitelistOnly'],
+  ['conversation', 'bilibili', 'comments', 'enabled'],
+  ['memory', 'enabled'],
+  ['memory', 'allowModelExperienceWrite'],
+  ['memory', 'allowRawTranscript'],
+  ['memory', 'includePrivateInFullBackup'],
   ['security', 'allowExternalPublisher'],
   ['security', 'allowLocalProducer'],
   ['scheduler', 'enabled'],
@@ -128,6 +140,48 @@ const NESTED_KEYS = {
   ]),
   'publishing.external': new Set(['command', 'args', 'timeoutMs', 'successJson']),
   agent: new Set(['enabled', 'baseUrl', 'apiKeyEnv', 'model', 'timeoutMs', 'persona']),
+  conversation: new Set(['enabled', 'maxReplyChars', 'maxTokens', 'maxContextTurns', 'contextTtlSec', 'im', 'bilibili']),
+  'conversation.im': new Set([
+    'enabled',
+    'replyTimeoutMs',
+    'minGapMs',
+    'maxPerHour',
+    'maxPerDay',
+    'privateOnly',
+    'allowMemoryHints'
+  ]),
+  'conversation.bilibili': new Set(['enabled', 'pollIntervalMinutes', 'maxMessageAgeSec', 'dm', 'comments']),
+  'conversation.bilibili.dm': new Set([
+    'enabled',
+    'whitelistOnly',
+    'maxPerRound',
+    'minChars',
+    'necessityMode',
+    'maxReplyChars',
+    'maxTokens',
+    'ignorePatterns'
+  ]),
+  'conversation.bilibili.comments': new Set([
+    'enabled',
+    'sources',
+    'maxPerRound',
+    'minChars',
+    'necessityMode',
+    'maxReplyChars',
+    'maxTokens',
+    'ignorePatterns'
+  ]),
+  memory: new Set([
+    'enabled',
+    'defaultPreferenceTtlDays',
+    'maxEntries',
+    'maxEntryBytes',
+    'maxRetrieved',
+    'experienceMinConfidence',
+    'allowModelExperienceWrite',
+    'allowRawTranscript',
+    'includePrivateInFullBackup'
+  ]),
   rateLimit: new Set([
     'minGapMs',
     'writeGapMs',
@@ -449,6 +503,86 @@ export function validateConfig(input) {
   requireString(input.agent.apiKeyEnv, 'agent.apiKeyEnv', { max: 200 });
   requireString(input.agent.model, 'agent.model', { max: 200 });
   requireInteger(input.agent.timeoutMs, 'agent.timeoutMs', 1000, 600000);
+
+  requireInteger(input.conversation.maxReplyChars, 'conversation.maxReplyChars', 20, 2000);
+  requireInteger(input.conversation.maxTokens, 'conversation.maxTokens', 16, 2000);
+  requireInteger(input.conversation.maxContextTurns, 'conversation.maxContextTurns', 0, 20, { allowZero: true });
+  requireInteger(input.conversation.contextTtlSec, 'conversation.contextTtlSec', 60, 86400);
+
+  requireInteger(input.conversation.im.replyTimeoutMs, 'conversation.im.replyTimeoutMs', 1000, 120000);
+  requireInteger(input.conversation.im.minGapMs, 'conversation.im.minGapMs', 500, 3600000);
+  requireInteger(input.conversation.im.maxPerHour, 'conversation.im.maxPerHour', 0, 1000, { allowZero: true });
+  requireInteger(input.conversation.im.maxPerDay, 'conversation.im.maxPerDay', 0, 10000, { allowZero: true });
+
+  requireInteger(input.conversation.bilibili.pollIntervalMinutes, 'conversation.bilibili.pollIntervalMinutes', 1, 1440);
+  requireInteger(input.conversation.bilibili.maxMessageAgeSec, 'conversation.bilibili.maxMessageAgeSec', 60, 604800);
+
+  const biliDm = input.conversation.bilibili.dm;
+  if (biliDm.whitelistOnly !== true) {
+    throw new AppError('CONFIG_INVALID', 'conversation.bilibili.dm.whitelistOnly must be true in this release', {
+      details: { path: 'conversation.bilibili.dm.whitelistOnly' }
+    });
+  }
+  requireInteger(biliDm.maxPerRound, 'conversation.bilibili.dm.maxPerRound', 0, 10, { allowZero: true });
+  requireInteger(biliDm.minChars, 'conversation.bilibili.dm.minChars', 1, 200);
+  requireEnum(biliDm.necessityMode, 'conversation.bilibili.dm.necessityMode', ['strict', 'balanced']);
+  requireInteger(biliDm.maxReplyChars, 'conversation.bilibili.dm.maxReplyChars', 20, 1000);
+  requireInteger(biliDm.maxTokens, 'conversation.bilibili.dm.maxTokens', 16, 1000);
+  requireArray(
+    biliDm.ignorePatterns,
+    'conversation.bilibili.dm.ignorePatterns',
+    (value) => typeof value === 'string' && value.length <= 200,
+    'short strings'
+  );
+  if (biliDm.ignorePatterns.length > 50) {
+    throw new AppError('CONFIG_INVALID', 'conversation.bilibili.dm.ignorePatterns exceeds 50 items', {
+      details: { path: 'conversation.bilibili.dm.ignorePatterns' }
+    });
+  }
+
+  const biliComments = input.conversation.bilibili.comments;
+  requireArray(
+    biliComments.sources,
+    'conversation.bilibili.comments.sources',
+    (value) => value === 'reply' || value === 'at',
+    'reply|at'
+  );
+  requireInteger(biliComments.maxPerRound, 'conversation.bilibili.comments.maxPerRound', 0, 10, { allowZero: true });
+  requireInteger(biliComments.minChars, 'conversation.bilibili.comments.minChars', 1, 200);
+  requireEnum(biliComments.necessityMode, 'conversation.bilibili.comments.necessityMode', ['strict', 'balanced']);
+  requireInteger(biliComments.maxReplyChars, 'conversation.bilibili.comments.maxReplyChars', 20, 1000);
+  requireInteger(biliComments.maxTokens, 'conversation.bilibili.comments.maxTokens', 16, 1000);
+  requireArray(
+    biliComments.ignorePatterns,
+    'conversation.bilibili.comments.ignorePatterns',
+    (value) => typeof value === 'string' && value.length <= 200,
+    'short strings'
+  );
+  if (biliComments.ignorePatterns.length > 50) {
+    throw new AppError('CONFIG_INVALID', 'conversation.bilibili.comments.ignorePatterns exceeds 50 items', {
+      details: { path: 'conversation.bilibili.comments.ignorePatterns' }
+    });
+  }
+
+  requireInteger(input.memory.defaultPreferenceTtlDays, 'memory.defaultPreferenceTtlDays', 1, 3650);
+  requireInteger(input.memory.maxEntries, 'memory.maxEntries', 10, 50000);
+  requireInteger(input.memory.maxEntryBytes, 'memory.maxEntryBytes', 256, 32768);
+  requireInteger(input.memory.maxRetrieved, 'memory.maxRetrieved', 1, 30);
+  if (
+    typeof input.memory.experienceMinConfidence !== 'number' ||
+    !Number.isFinite(input.memory.experienceMinConfidence) ||
+    input.memory.experienceMinConfidence < 0 ||
+    input.memory.experienceMinConfidence > 1
+  ) {
+    throw new AppError('CONFIG_INVALID', 'memory.experienceMinConfidence must be a number between 0 and 1', {
+      details: { path: 'memory.experienceMinConfidence' }
+    });
+  }
+  if (input.memory.allowRawTranscript !== false) {
+    throw new AppError('CONFIG_INVALID', 'memory.allowRawTranscript must be false in this release', {
+      details: { path: 'memory.allowRawTranscript' }
+    });
+  }
 
   requireInteger(input.rateLimit.minGapMs, 'rateLimit.minGapMs', 500, 86400000);
   requireInteger(input.rateLimit.writeGapMs, 'rateLimit.writeGapMs', 30000, 86400000);

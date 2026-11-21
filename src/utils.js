@@ -541,3 +541,23 @@ export function asPositiveInt(value) {
 export function seconds(ms) {
   return Math.round(ms / 1000);
 }
+
+/**
+ * Exact comparison for arbitrary-width integer identifiers (such as Bilibili
+ * 64-bit `msg_key` and `msg_seqno`) without IEEE-754 precision loss.
+ */
+export function compareNumericString(a, b) {
+  const sa = String(a ?? '0').trim();
+  const sb = String(b ?? '0').trim();
+  if (/^-?\d+$/.test(sa) && /^-?\d+$/.test(sb)) {
+    const ba = BigInt(sa);
+    const bb = BigInt(sb);
+    return ba < bb ? -1 : ba > bb ? 1 : 0;
+  }
+  const na = Number(sa);
+  const nb = Number(sb);
+  if (Number.isFinite(na) && Number.isFinite(nb)) {
+    return na < nb ? -1 : na > nb ? 1 : 0;
+  }
+  return sa.localeCompare(sb);
+}

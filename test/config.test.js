@@ -157,3 +157,50 @@ test('browse failure cooldown and no-subtitle fallback are validated config fiel
   unknown.browse.typoCooldown = 1;
   assert.throws(() => validateConfig(unknown), (error) => error.code === 'CONFIG_INVALID');
 });
+
+test('conversation and memory configs have safe defaults, fail closed on unsafe overrides, and are blocked on HTTP PATCH', async () => {
+  const {
+    DEFAULT_CONFIG: DEF,
+    ConfigService: CfgSvc,
+    validateConfig: valCfg
+  } = await import('../src/config.js');
+  const { deepClone: clone } = await import('../src/utils.js');
+  const fsMod = await import('node:fs/promises');
+  const osMod = await import('node:os');
+  const pathMod = await import('node:path');
+
+  assert.equal(DEF.conversation.enabled, false);
+  assert.equal(DEF.conversation.im.enabled, false);
+  assert.equal(DEF.conversation.bilibili.enabled, false);
+  assert.equal(DEF.conversation.bilibili.dm.whitelistOnly, true);
+  assert.equal(DEF.memory.enabled, false);
+  assert.equal(DEF.memory.allowRawTranscript, false);
+
+  const badWhitelist = clone(DEF);
+  badWhitelist.conversation.bilibili.dm.whitelistOnly = false;
+  assert.throws(() => valCfg(badWhitelist), (err) => err.code === 'CONFIG_INVALID');
+
+  const badTranscript = clone(DEF);
+  badTranscript.memory.allowRawTranscript = true;
+  assert.throws(() => valCfg(badTranscript), (err) => err.code === 'CONFIG_INVALID');
+
+  const badTokens = clone(DEF);
+  badTokens.conversation.maxTokens = 99999;
+  assert.throws(() => valCfg(badTokens), (err) => err.code === 'CONFIG_INVALID');
+
+  const tmpDir = await fsMod.mkdtemp(pathMod.join(osMod.tmpdir(), 'xfy-cfg-conv-'));
+  try {
+    const svc = new CfgSvc({ dataDir: tmpDir, env: {} });
+    await svc.load();
+    await assert.rejects(
+      () => svc.update({ conversation: { enabled: true } }, { source: 'http', expectedRevision: 0 }),
+      (err) => err.code === 'FORBIDDEN'
+    );
+    await assert.rejects(
+      () => svc.update({ memory: { enabled: true } }, { source: 'http', expectedRevision: 0 }),
+      (err) => err.code === 'FORBIDDEN'
+    );
+  } finally {
+    await fsMod.rm(tmpDir, { recursive: true, force: true });
+  }
+});

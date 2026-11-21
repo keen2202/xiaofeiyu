@@ -17,7 +17,8 @@ export const IM_SCOPES = Object.freeze([
   'task.read.own',
   'task.cancel.own',
   'approval.decide.own',
-  'comment.draft'
+  'comment.draft',
+  'im.chat'
 ]);
 
 export const KNOWN_SCOPES = Object.freeze([
@@ -27,6 +28,9 @@ export const KNOWN_SCOPES = Object.freeze([
   'diary.read.own',
   'diary.generate.own',
   'diary.generate.private',
+  'conversation.run',
+  'memory.read.own',
+  'memory.write.own',
   'dm.send',
   'publish.create',
   'artifact.import',
@@ -164,7 +168,8 @@ export class IdentityService {
       ...(config.comments.enabled ? ['comment.draft'] : []),
       ...(config.directMessages.enabled ? ['dm.send'] : []),
       ...(config.diary.enabled ? ['diary.generate.own'] : []),
-      ...(config.diary.enabled && config.diary.privateBook ? ['diary.generate.private'] : [])
+      ...(config.diary.enabled && config.diary.privateBook ? ['diary.generate.private'] : []),
+      ...(config.conversation?.enabled && config.conversation?.bilibili?.enabled ? ['conversation.run'] : [])
     ];
     const principal = makePrincipal({ id, kind: 'service', sourceKind: 'scheduler', role: 'scheduler',
       workspaceId: tx.workspaceId, scopes, displayName: 'configured scheduler', createdAt: current?.createdAt || nowIso(this.now) });
