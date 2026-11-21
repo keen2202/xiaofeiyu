@@ -27,6 +27,7 @@ import {
   sha256Hex
 } from './utils.js';
 import { validateInstance, validateState } from './store.js';
+import { computeMemoryCoverage } from './memory.js';
 
 export const MIGRATION_SCHEMA_VERSION = 1;
 export const MIGRATION_STATE_VERSION = 3;
@@ -441,6 +442,7 @@ export class MigrationService {
           holds: refreshed.recovery?.holds || [],
           caseId: refreshed.recovery?.id || null
         },
+        memoryCoverage: computeMemoryCoverage(refreshed),
         createdAt: migration.preparedAt || nowIso(this.now),
         sealedAt: nowIso(this.now),
         fileCount: files.length,
@@ -1461,6 +1463,7 @@ export class MigrationService {
           holds: targetState.recovery?.holds || [],
           caseId: targetState.recovery?.id || null
         },
+        memoryCoverage: computeMemoryCoverage(targetState),
         createdAt,
         sealedAt: nowIso(this.now),
         fileCount: files.length,

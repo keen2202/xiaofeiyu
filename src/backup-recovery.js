@@ -2,6 +2,11 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from './errors.js';
 import {
+  applyRevocationsToState,
+  computeMemoryCoverage,
+  sanitizeMemoryForBackup
+} from './memory.js';
+import {
   assertNoMatchingHold,
   makeRecoveryHold,
   makeMigrationHold,
@@ -187,9 +192,12 @@ export class BackupPolicyService {
 
 const INTERNAL_STATE_KEYS = new Set(['checkpointFence', 'backups']);
 
-export function sanitizeStateForBackup(state) {
+export function sanitizeStateForBackup(state, { includePrivateMemory = true } = {}) {
   const clone = deepClone(state);
   for (const key of INTERNAL_STATE_KEYS) delete clone[key];
+  if (clone.memory !== undefined) {
+    clone.memory = sanitizeMemoryForBackup(clone.memory, { includePrivate: includePrivateMemory });
+  }
   if (clone.recovery) {
     clone.recovery = {
       ...clone.recovery,
@@ -763,7 +771,8 @@ export class BackupService {
     const capture = await this.store.transaction(async (draft, tx) => {
       await this._assertGateForBackupInTransaction(draft, tx, { allowTargetBootstrap });
       const cutAt = nowIso(this.now);
-      const sanitized = sanitizeStateForBackup(draft);
+      const includePrivateMemory = this.configService?.get?.()?.memory?.includePrivateInFullBackup !== false;
+      const sanitized = sanitizeStateForBackup(draft, { includePrivateMemory });
       const pendingExcluded = [
         ...Object.keys(sanitized.artifactPendingImports || {}).map((id) => `artifactPendingImport:${id}`),
         ...Object.values(sanitized.diaries || {})
@@ -935,6 +944,7 @@ export class BackupService {
           rebuildable: pendingCount > 0 ? ['journalPending'] : [],
           complete: kind === 'full' ? missingArtifacts.length === 0 : false
         },
+        memoryCoverage: computeMemoryCoverage(capture.state),
         excludedData: [
           'credentials',
           'approval_nonces',
@@ -1010,6 +1020,10 @@ export class BackupService {
         return latestIndex.backups[backupId];
       });
       publishedToIndex = true;
+      await this.syncMemoryRevocations({
+        revocations: capture.state.memory?.revocations || {},
+        tombstones: capture.state.memory?.tombstones || {}
+      }).catch(() => {});
       await this.store.transaction(async (draft) => {
         for (const oldId of priorFailedIds) {
           delete draft.backups[oldId];
@@ -1094,6 +1108,47 @@ export class BackupService {
       // fresh healthy point from suspicious data.
       throw new AppError('RECOVERY_GAP', 'normal backup is not allowed during this recovery phase');
     }
+  }
+
+  async syncMemoryRevocations({ revocations = {}, tombstones = {} } = {}) {
+    let policy;
+    try {
+      policy = await this._policy();
+    } catch {
+      return { synced: false, reason: 'policy_not_configured' };
+    }
+    return this._withIndexLock(async () => {
+      const token = await this._acquireIndexFileLock(policy);
+      try {
+        const targetFile = path.join(policy.destinationRoot, 'memory-revocations.json');
+        let existing = { schemaVersion: 1, revocations: {}, tombstones: {} };
+        if (await pathExists(targetFile)) {
+          try {
+            const parsed = JSON.parse(await fsp.readFile(targetFile, 'utf8'));
+            if (parsed && typeof parsed === 'object') {
+              existing = {
+                schemaVersion: 1,
+                revocations: { ...(parsed.revocations || {}) },
+                tombstones: { ...(parsed.tombstones || {}) }
+              };
+            }
+          } catch {
+            // Ignore corrupt/partial sidecar and rewrite from known union.
+          }
+        }
+        Object.assign(existing.revocations, revocations || {});
+        Object.assign(existing.tombstones, tombstones || {});
+        existing.updatedAt = nowIso(this.now);
+        await atomicWriteJson(targetFile, existing);
+        return {
+          synced: true,
+          revocations: Object.keys(existing.revocations).length,
+          tombstones: Object.keys(existing.tombstones).length
+        };
+      } finally {
+        await this._releaseIndexFileLock(policy, token);
+      }
+    });
   }
 
   async verify(backupId) {
@@ -2360,7 +2415,7 @@ export class RecoveryService {
     };
   }
 
-  async restore({ from, to, requestId }, humanContext) {
+  async restore({ from, to, requestId, revocationLog = null, revocationProof = null }, humanContext) {
     const startedMs = this.now().getTime();
     if (typeof requestId !== 'string' || requestId === '') throw new AppError('CONFIG_INVALID', 'requestId is required');
     await this._requireHuman(humanContext, { action: 'recovery.restore', requestId, from: String(from), to: String(to) });
@@ -2396,6 +2451,7 @@ export class RecoveryService {
             holds: existing.holds,
             unknownExposures: existing.unknownExposures,
             missingMedia: existing.missingMedia || [],
+            memoryRevocationStatus: existing.memoryRevocationStatus || null,
             deduplicated: true,
             elapsedMs: this.now().getTime() - startedMs
           };
@@ -2677,6 +2733,26 @@ export class RecoveryService {
       }
     }
     targetState.recovery.missingMedia = missingMedia;
+    let mergedRevocations = {
+      revocations: { ...(revocationLog?.revocations || {}) },
+      tombstones: { ...(revocationLog?.tombstones || {}) }
+    };
+    const sidecarRevocationFile = path.resolve(sourceDir, '..', '..', 'memory-revocations.json');
+    if (await pathExists(sidecarRevocationFile)) {
+      try {
+        const sidecar = JSON.parse(await fsp.readFile(sidecarRevocationFile, 'utf8'));
+        Object.assign(mergedRevocations.revocations, sidecar?.revocations || {});
+        Object.assign(mergedRevocations.tombstones, sidecar?.tombstones || {});
+      } catch {
+        // Missing/unreadable sidecar leaves completeProof=false so memory stays quarantined.
+      }
+    }
+    const memoryRevocationStatus = applyRevocationsToState(targetState, mergedRevocations, {
+      recoveryId,
+      cutAt: verified.manifest.cutAt,
+      completeProof: revocationProof?.complete === true,
+      nowIsoStr: createdAt
+    });
     const instance = {
       schemaVersion: 1,
       instanceId: targetInstanceId,
@@ -2726,6 +2802,7 @@ export class RecoveryService {
       uncertaintyRange: targetState.recovery.uncertaintyRange,
       decisions: [],
       missingMedia,
+      memoryRevocationStatus,
       pendingExcluded: verified.manifest.pendingExcluded || [],
       parentRecovery: verified.manifest.parentRecovery || null,
       createdAt,
@@ -2753,6 +2830,7 @@ export class RecoveryService {
       finishedAt: nowIso(this.now),
       elapsedMs: this.now().getTime() - startedMs,
       missingMedia,
+      memoryRevocationStatus,
       pendingExcluded: verified.manifest.pendingExcluded || [],
       sourceBytes: verified.manifest.files.reduce((sum, entry) => sum + entry.sizeBytes, 0)
     });
@@ -2782,6 +2860,7 @@ export class RecoveryService {
       holds,
       unknownExposures,
       missingMedia,
+      memoryRevocationStatus,
       pendingExcluded: verified.manifest.pendingExcluded || [],
       restoreTestRecord,
       deduplicated: false,

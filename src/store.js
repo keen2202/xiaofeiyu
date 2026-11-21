@@ -4,6 +4,7 @@ import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { AppError } from './errors.js';
 import { validateTaskCombination } from './task-manager.js';
+import { validateMemoryState } from './memory.js';
 import {
   atomicWriteJson,
   deepClone,
@@ -124,6 +125,12 @@ export function createInitialState({
     checkpointFence: null,
     artifactPins: {},
     backups: {},
+    memory: {
+      entries: {},
+      revocations: {},
+      tombstones: {},
+      metrics: { retrievals: 0, hits: 0, crossScopeDenied: 0 }
+    },
     timeZone,
     createdAt: nowIso(now),
     updatedAt: nowIso(now)
@@ -356,6 +363,9 @@ function validateExtendedNestedState(state) {
     if (fileMode !== undefined && (!Number.isSafeInteger(fileMode) || fileMode < 0)) {
       throw new AppError('STORE_CORRUPTED', `state.artifactPendingImports.${importId}.fileMode is invalid`);
     }
+  }
+  if (state.memory !== undefined) {
+    validateMemoryState(state.memory);
   }
 }
 
