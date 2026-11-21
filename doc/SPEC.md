@@ -1,11 +1,12 @@
 # dsh-bili-unified 技术规范（Spec）
 
-- 状态：**架构方向已确认；0.2.1-draft 已在本工作区实现；2026-11-12 当前树回归 417 项、414 通过、0 失败、3 项环境跳过；完整真实环境验收未完成，现状见 TASKS §0**
+- 状态：**架构方向已确认；0.2.1-draft 已在本工作区实现；2026-11-21 当前树回归 471 项、468 通过、0 失败、3 项环境跳过；完整真实环境验收与 GATE-MEM 正式签署未完成，现状见 TASKS §0**
 - 规范版本：0.2.1-draft
-- 日期：2026-11-06（最近修订：2026-11-20）
+- 日期：2026-11-06（最近修订：2026-11-21）
 - 修订记录：2026-11-05 按 `report/REVIEW_REPORT.md` 完成文档一致性与可执行性修订；2026-11-06 按二次复核收尾测试分类、requestKey与交叉引用；2026-11-09 记录本工作区实现与 P1/P2 修复（离线测试 369 项、367 通过、0 失败、2 skip）；2026-11-11 记录优先级 1–6 整改（F01–F10 修复、当前树 406 项与覆盖率复测、Linux Node 24/22 各 406 项、真实媒体、双向跨 OS 合成迁移、跨机 full 只读恢复），均不改变 GATE-0，也不代表真实外发/独立介质验收完成。
 - 2026-11-12 同步：命令入口当前授权、IM 待重验绑定、通知抑制及仅 IM 迁移重验已整改；证据见 `report/AUTHORITY_FOLLOWUP_2026-11-12.md`，保留此前各轮验收的版本范围。
 - 2026-11-20 同步：补齐 FR-MIG-008 的本地调度启入口 `instance enable-scheduler`（受控 TTY owner 证明；要求实例 active、migration active、recovery normal、owner 与 scheduler 主体已重验且 `scheduler.enabled=true`；写 prepared/enabled 审计事件并清除 `instance.schedulerDisabled`；宿主重启后生效），见 §17.3、§25.4。
+- 2026-11-21 同步：同步 §28 实时自主对话（`src/modules/conversation.js`）与三层版本化记忆（`src/memory.js`）默认关闭的离线实现与安全/一致性加固（workspace 写/私密读隔离、`memory.query` 白名单与强制越权审计、IM 会话并发限流锁与提交前 `im.chat` 复检、`replyTimeoutMs` 接线、DM `resume` 透传 `replyToMsgKey`、B 站 64 位 `msg_key`/`msg_seqno` 精度与 `unknown`/草稿如实记账、评论 `bvid` 自有视频零 token 预检、`memory-revocations.json` 跨进程文件锁）；语法检查 119 文件通过，全量测试 471 项 / 468 通过 / 0 失败 / 3 skip；不构成 GATE-MEM 正式签署或真实外发授权。
 - 设计依据：`DESIGN.md`
 - 实施拆解：`TASKS.md`（0.2.1-draft；新增灾备条款、账本 v3、FR-DR-001～010 与 T20～T22 已同步到任务表）
 
@@ -77,7 +78,10 @@ dsh-bili-unified/
     event-journal.js
     artifact-store.js
     migration.js
+    migration-capabilities.js
     backup-recovery.js
+    scheduler-control.js
+    memory.js
     adapters/
       registry.js
       platforms/bilibili.js
@@ -87,6 +91,7 @@ dsh-bili-unified/
     modules/
       browse.js
       comments.js
+      conversation.js
       direct-messages.js
       diary.js
       production.js
@@ -1403,3 +1408,11 @@ ApprovalService.decide({approvalId, decision, nonce, mode}, trustedHumanContext)
 - 新增本地模块目标为backup-recovery.js，复用Store/Artifact/事件归档与主体权限，不新建分布式服务。以下每个入口都必须在预留和实际派发边界接入健康恢复点及RecoveryHold检查：§7.2平台写、§15.4 Manual人工补录、§15.5 External发布、§22.3通知/outbox、§24付费Provider；§24本地免费阶段与§25迁移prepare/activate还须检查迁移/恢复冻结。§6/§10只负责状态与hold约束，不能替代派发网关；同机HTTP/CLI/IM/scheduler入口不能保留绕过路径。
 - 契约与验收已写入DESIGN/SPEC，TASKS已同步T20～T22、新增10条FR-DR及账本v3的任务映射。2026-11-09 本工作区已按本规范完成离线实现与 P1/P2 修复：§27.8 所列派发入口均接入健康恢复点与 RecoveryHold 检查，备份索引使用跨进程文件锁+CAS，灾备解冻前置与区间闭合已实现（离线测试通过，详见 `report/P1_P2_FIX_REPORT_2026-11-09.md`）。后续已完成合成数据双向跨 OS 迁移、一次小样本 full 只读恢复及 owner 核验的远程独立账本保护点；持续 RPO/RTO、真实介质故障和生产账本迁移仍未验收。分项证据与限制见 TASKS §0，不得以离线或单次样本替代完整验收。
 
+
+## 28. 实时自主对话与分层记忆契约
+
+- `FR-CONV-001`（默认关闭与配置隔离）：`conversation.*` 与 `memory.*` 默认均关闭（`enabled: false`），`conversation.bilibili.dm.whitelistOnly` 强制 `true`、`memory.allowRawTranscript` 强制 `false`，且二者均不在 `HTTP_CONFIG_PATHS` 中，禁止通过 HTTP `PATCH /config` 远程开启。
+- `FR-CONV-002`（QQ IM 实时自主对话）：仅当 `conversation.enabled && conversation.im.enabled` 且绑定具备 `im.chat` 范围时，允许自然语言私聊触发 `AgentClient.generateReply`（遵循 `conversation.im.replyTimeoutMs` 超时覆盖）并经 `EffectGateway` outbox 与立即 `pump()` 回信（结构化 JSON 命令通道保持不变）。短时多轮上下文仅保存在有界内存滑动窗口（受 `maxContextTurns` 与 `contextTtlSec` 限制），禁止写入账本或事件原文；发送前与提交事务内按会话串行锁 fail-closed 检查 `privateOnly`、备份保护、`im_conversation` RecoveryHold、迁移冻结、冷却/日小时额度与 `im.chat` 绑定范围（未通过前消耗 0 LLM token）。
+- `FR-CONV-003`（B 站受限自动回复）：`conversation.bilibili` 可由 `Coordinator` 调度或 `conversation.poll` / `POST /run/conversation` 触发。所有入站 DM 与评论通知必须先经过确定性零 token 过滤器 `evaluateBilibiliNecessity`（含 `bvid` 通知前置解析自有视频检查）过滤灌水/致谢/广告/过期/非白名单及自有内容；通过后受 `maxTokens` 上限与 `[SKIP]` 逃生开关约束。64 位 `msg_key`/`msg_seqno` 须按原始十进制字符串解析并采用高精度整数比较；DM 回复前在写模式下预检互关并使用 `replyToMsgKey` 绑定幂等目标键（支持人工 `resume` 沿用原 `replyToMsgKey`）；发送结果为 `unknown`/`failed`/`not_sent` 时不得计为已回复或写入 `conversation.bilibili.replied`；评论回复遵循 `comments.mode`（`approval`/`auto`，草稿单独记 `drafted` 与 `conversation.bilibili.drafted`）、`parent > 0` 楼层目标键隔离且强制 `allowPrivate: false`。
+- `FR-MEM-001`（§9 三层版本化记忆）：`MemoryService`（`src/memory.js`）维护 `fact`、`preference`、`experience` 三层版本化条目，强制 `expectedRevision` 乐观并发、同键等权冲突转 `disputed`、人类确认 `preference` 降级冲突 `experience`、`validUntil` 自动过期、基于归档日志（含恢复前父 epoch 与 >2000 事件）的 `rebuildFacts`、密文/绝对路径/原始对话拒绝、正整数 `limit` 校验、严格 scope 与 `private` ACL 隔离（`workspace/*` 仅 owner 可写/重建且 `private` 仅 owner 可读；`revise`/`supersede`/`revoke` 强制校验人类来源证明；`memory.query` 参数白名单并强制越权审计）。
+- `FR-MEM-002`（跨备份撤销持久化与恢复隔离）：`BackupService` 记录 `memoryCoverage` 并在备份库跨进程文件锁保护下将撤销/墓碑同步至 `<destinationRoot>/memory-revocations.json`；`RecoveryService.restore` 通过 `applyRevocationsToState` 重放已知撤销与墓碑防止旧备份复活已遗忘内容，并在缺失完备性证明时将存活的 `preference`/`experience` 隔离为 `revoked_unknown`，仅本地 owner 通过一次性人类证明调用 `verifyAfterRecovery`（`revise`/`revoke`/`tombstone`）后方可恢复使用。
