@@ -14,6 +14,7 @@ export class Coordinator {
     production = null,
     publisher = null,
     agent = null,
+    conversation = null,
     now = () => new Date(),
     logger
   } = {}) {
@@ -28,6 +29,7 @@ export class Coordinator {
     this.production = production;
     this.publisher = publisher;
     this.agent = agent;
+    this.conversation = conversation;
     this.now = now;
     this.logger = logger;
     this.timer = null;
@@ -136,6 +138,13 @@ export class Coordinator {
       if (config.diary.enabled && config.diary.daily && localTime >= config.scheduler.diaryTime && cursor.diaryLastDate !== today) {
         actions.push('diary');
       }
+      if (config.conversation?.enabled && config.conversation?.bilibili?.enabled && this.conversation) {
+        const lastConv = cursor.bilibiliConversationLastRunAt ? Date.parse(cursor.bilibiliConversationLastRunAt) : 0;
+        const intervalMs = (config.conversation.bilibili.pollIntervalMinutes || 5) * 60 * 1000;
+        if (!lastConv || now.getTime() - lastConv >= intervalMs) {
+          actions.push('conversation');
+        }
+      }
       if (actions.length === 0) return { ran: [] };
       const outcomes = [];
       for (const action of actions) {
@@ -175,6 +184,25 @@ export class Coordinator {
             });
           }
           outcomes.push(succeeded ? 'diary' : 'diary_failed');
+        } else if (action === 'conversation') {
+          let ok = false;
+          try {
+            const principal = await this._schedulerPrincipal();
+            await this.runBilibiliConversation({ trigger: 'scheduler', principal, mode: 'go' });
+            ok = true;
+          } catch (error) {
+            this.logger?.warn?.('scheduled bilibili conversation poll failed', {
+              code: error.code || 'DEPENDENCY_UNAVAILABLE',
+              message: error.message
+            });
+          }
+          await this.store.transaction(async (draft) => {
+            draft.cursors.scheduler = {
+              ...(draft.cursors.scheduler || {}),
+              bilibiliConversationLastRunAt: nowIso(this.now)
+            };
+          });
+          outcomes.push(ok ? 'conversation' : 'conversation_failed');
         }
       }
       return { ran: actions, outcomes };
@@ -378,6 +406,21 @@ export class Coordinator {
 
   async runDiary({ date, scope = null, book = null, force = false, principal = null } = {}) {
     return this._exclusive('diary', () => this._runDiary({ date, scope, book, force, principal }));
+  }
+
+  async runBilibiliConversation({ trigger = 'manual', principal = null, mode = 'go' } = {}) {
+    return this._exclusive('conversation', async () => {
+      if (!this.conversation) throw new AppError('CAPABILITY_UNSUPPORTED', 'conversation module is unavailable');
+      const config = this.configService.get();
+      if (!config.conversation?.enabled || !config.conversation?.bilibili?.enabled) {
+        throw new AppError('FEATURE_DISABLED', 'Bilibili autonomous conversation is disabled');
+      }
+      if (trigger === 'scheduler' && !config.scheduler.enabled) {
+        throw new AppError('FEATURE_DISABLED', 'scheduler is disabled');
+      }
+      const owner = principal || (await this._schedulerPrincipal());
+      return this.conversation.pollBilibili({ trigger, principal: owner, mode });
+    });
   }
 
   async _runDiary({ date, scope = null, book = null, force = false, principal = null } = {}) {

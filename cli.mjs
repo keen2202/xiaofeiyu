@@ -135,6 +135,8 @@ function canBootstrapLocalOwner(runtime, state) {
 function isReadOnlyInspection(command) {
   return (
     (command[0] === 'im' && command[1] === 'status') ||
+    (command[0] === 'conversation' && command[1] === 'status') ||
+    (command[0] === 'memory' && (command[1] === 'status' || command[1] === 'query')) ||
     (command[0] === 'migration' && command[1] === 'status') ||
     (command[0] === 'backup' && (command[1] === 'status' || command[1] === 'verify')) ||
     (command[0] === 'recovery' && command[1] === 'inspect') ||
@@ -200,6 +202,9 @@ const BINDING_LABELS = [
   ['file', 'File'],
   ['role', 'Role'],
   ['kind', 'Kind'],
+  ['entryId', 'Entry ID'],
+  ['scope', 'Scope'],
+  ['decision', 'Decision'],
   ['note', 'Note'],
   ['reason', 'Reason'],
   ['mode', 'Mode'],
@@ -324,6 +329,12 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         'node cli.mjs account verify [--platform bilibili] | account resume --platform bilibili [--note <note>] --confirm',
         'node cli.mjs instance enable-scheduler [--note <note>] --confirm',
         'node cli.mjs browse --dry|--go | diary --date <date> [--scope <scope>] [--book <book>] [--force]',
+        'node cli.mjs conversation status | conversation poll --dry|--go',
+        'node cli.mjs memory status | memory query [--scope <scope>] [--channel <ch>] [--limit <n>]',
+        'node cli.mjs memory add --file <json> [--confirm] | memory revise <id> --expected-revision <n> [--file <json>] [--confirm]',
+        'node cli.mjs memory revoke <id> [--expected-revision <n>] [--reason <text>] --confirm | memory tombstone <id> [--expected-revision <n>] [--reason <text>] --confirm',
+        'node cli.mjs memory verify <id> revise|revoke|tombstone --expected-revision <n> [--file <json>] [--reason <text>] --confirm',
+        'node cli.mjs memory rebuild-facts [--scope <scope>]',
         'node cli.mjs comment --draft <json> | approval decide <id> approve|reject [--nonce <nonce>] --confirm --dry|--go',
         'node cli.mjs dm --to <mid> --text <text> --dry|--go',
         'node cli.mjs artifact import --file <path> --role <role> --confirm',
@@ -664,6 +675,199 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         book: flags.book || null,
         force: flags.force === true
       }, 'go'));
+      return 0;
+    }
+    if (command[0] === 'conversation' && command[1] === 'status') {
+      if (!runtime.conversation) throw waitingFor('ConversationModule');
+      print(stdout, runtime.conversation.status());
+      return 0;
+    }
+    if (command[0] === 'conversation' && command[1] === 'poll') {
+      const mode = modeFrom(flags, { required: true });
+      print(stdout, await dispatch(runtime, principal, 'conversation.poll', {}, mode));
+      return 0;
+    }
+    if (command[0] === 'memory' && command[1] === 'status') {
+      if (!runtime.memory) throw waitingFor('MemoryService');
+      print(stdout, await runtime.memory.status());
+      return 0;
+    }
+    if (command[0] === 'memory' && command[1] === 'query') {
+      const scopes = flags.scope
+        ? String(flags.scope).split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      let limit;
+      if (flags.limit !== undefined) {
+        limit = Number(flags.limit);
+        if (!Number.isSafeInteger(limit) || limit < 1) {
+          throw new CliUsageError('--limit must be a positive integer');
+        }
+      }
+      print(
+        stdout,
+        await dispatch(
+          runtime,
+          principal,
+          'memory.query',
+          {
+            scopes,
+            channel: flags.channel ? String(flags.channel) : null,
+            limit
+          },
+          'dry'
+        )
+      );
+      return 0;
+    }
+    if (command[0] === 'memory' && command[1] === 'add') {
+      const data = await readJsonArg(flags.file);
+      let context = null;
+      if (data?.kind === 'preference') {
+        requireConfirm(flags, 'memory add (preference)');
+        context = await humanContext(
+          runtime,
+          { action: 'memory.add', kind: data.kind, scope: data.scope, payloadHash: jcsHash(data.payload || {}) },
+          { io }
+        );
+      }
+      print(
+        stdout,
+        await dispatch(
+          runtime,
+          context ? context.principal : principal,
+          'memory.add',
+          data,
+          'go',
+          context ? { humanContext: context } : {}
+        )
+      );
+      return 0;
+    }
+    if (command[0] === 'memory' && command[1] === 'revise') {
+      const entryId = command[2];
+      if (!entryId) throw new CliUsageError('usage: memory revise <entry-id> --expected-revision <n> [--file <json>]');
+      const expectedRevision = Number(requireFlag(flags, 'expected-revision', 'memory revise requires --expected-revision <n>'));
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+        throw new CliUsageError('--expected-revision must be a positive integer');
+      }
+      const patch = flags.file ? await readJsonArg(flags.file) : {};
+      const snapshot = await runtime.store.getSnapshot();
+      const existing = snapshot.memory?.entries?.[entryId];
+      let context = null;
+      if (existing?.kind === 'preference' || existing?.status === 'revoked_unknown' || flags.confirm === true) {
+        context = await humanContext(
+          runtime,
+          { action: 'memory.revise', entryId, expectedRevision },
+          { io }
+        );
+      }
+      print(
+        stdout,
+        await dispatch(
+          runtime,
+          context ? context.principal : principal,
+          'memory.revise',
+          {
+            ...patch,
+            entryId,
+            expectedRevision,
+            ...(flags.reason ? { reason: String(flags.reason) } : {})
+          },
+          'go',
+          context ? { humanContext: context } : {}
+        )
+      );
+      return 0;
+    }
+    if (command[0] === 'memory' && command[1] === 'revoke') {
+      requireConfirm(flags, 'memory revoke');
+      const entryId = command[2];
+      if (!entryId) throw new CliUsageError('usage: memory revoke <entry-id> [--expected-revision <n>] [--reason <text>] --confirm');
+      const expectedRevision = flags['expected-revision'] !== undefined ? Number(flags['expected-revision']) : null;
+      if (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
+        throw new CliUsageError('--expected-revision must be a positive integer');
+      }
+      const context = await humanContext(runtime, { action: 'memory.revoke', entryId, expectedRevision }, { io });
+      print(
+        stdout,
+        await dispatch(
+          runtime,
+          context.principal,
+          'memory.revoke',
+          { entryId, expectedRevision, reason: flags.reason ? String(flags.reason) : '' },
+          'go',
+          { humanContext: context }
+        )
+      );
+      return 0;
+    }
+    if (command[0] === 'memory' && command[1] === 'tombstone') {
+      requireConfirm(flags, 'memory tombstone');
+      const entryId = command[2];
+      if (!entryId) throw new CliUsageError('usage: memory tombstone <entry-id> [--expected-revision <n>] [--reason <text>] --confirm');
+      const expectedRevision = flags['expected-revision'] !== undefined ? Number(flags['expected-revision']) : null;
+      if (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
+        throw new CliUsageError('--expected-revision must be a positive integer');
+      }
+      const context = await humanContext(runtime, { action: 'memory.tombstone', entryId, expectedRevision }, { io });
+      print(
+        stdout,
+        await dispatch(
+          runtime,
+          context.principal,
+          'memory.tombstone',
+          { entryId, expectedRevision, reason: flags.reason ? String(flags.reason) : '' },
+          'go',
+          { humanContext: context }
+        )
+      );
+      return 0;
+    }
+    if (command[0] === 'memory' && command[1] === 'verify') {
+      requireConfirm(flags, 'memory verify');
+      const entryId = command[2];
+      const decision = command[3];
+      if (!entryId || !['revise', 'revoke', 'tombstone'].includes(decision)) {
+        throw new CliUsageError('usage: memory verify <entry-id> revise|revoke|tombstone --expected-revision <n> [--file <json>] [--reason <text>] --confirm');
+      }
+      const expectedRevision = Number(requireFlag(flags, 'expected-revision', 'memory verify requires --expected-revision <n>'));
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+        throw new CliUsageError('--expected-revision must be a positive integer');
+      }
+      if (!runtime.memory) throw waitingFor('MemoryService');
+      const patch = flags.file ? await readJsonArg(flags.file) : {};
+      const context = await humanContext(
+        runtime,
+        { action: 'memory.verify', entryId, decision, expectedRevision },
+        { io }
+      );
+      print(
+        stdout,
+        await runtime.memory.verifyAfterRecovery(
+          {
+            ...patch,
+            entryId,
+            decision,
+            expectedRevision,
+            ...(flags.reason ? { reason: String(flags.reason) } : {})
+          },
+          context.principal,
+          context
+        )
+      );
+      return 0;
+    }
+    if (command[0] === 'memory' && command[1] === 'rebuild-facts') {
+      print(
+        stdout,
+        await dispatch(
+          runtime,
+          principal,
+          'memory.rebuild-facts',
+          { scope: flags.scope ? String(flags.scope) : null },
+          'go'
+        )
+      );
       return 0;
     }
     if (command[0] === 'comment' && flags.draft) {

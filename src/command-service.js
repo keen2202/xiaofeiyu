@@ -38,7 +38,9 @@ const OWNER_ONLY_ACTIONS = new Set([
   'recovery.authorize',
   'recovery.preserve',
   'account.verify',
-  'account.resume'
+  'account.resume',
+  'memory.tombstone',
+  'memory.rebuild-facts'
 ]);
 
 /**
@@ -89,7 +91,7 @@ export function projectTask(task) {
   return projection;
 }
 
-const READ_ONLY_ACTIONS = new Set(['status.get', 'task.get', 'task.list']);
+const READ_ONLY_ACTIONS = new Set(['status.get', 'task.get', 'task.list', 'memory.query']);
 
 const IM_ACTIONS = new Set([
   'production.create',
@@ -321,6 +323,12 @@ export class CommandService {
     const scope = {
       'browse.run': 'browse.run',
       'diary.generate': 'diary.generate.own',
+      'conversation.poll': 'conversation.run',
+      'memory.add': 'memory.write.own',
+      'memory.revise': 'memory.write.own',
+      'memory.supersede': 'memory.write.own',
+      'memory.revoke': 'memory.write.own',
+      'memory.query': 'memory.read.own',
       'comment.draft': 'comment.draft',
       'comment.send': 'comment.draft',
       'dm.send': 'dm.send',
@@ -381,6 +389,78 @@ export class CommandService {
           principal
         });
         return { executionMode: 'go', result: { ...result, content: undefined } };
+      }
+      case 'conversation.poll': {
+        if (this.services.coordinator) {
+          const result = await this.services.coordinator.runBilibiliConversation({
+            principal,
+            trigger: sourceKind,
+            mode: request.mode
+          });
+          return { executionMode: request.mode, result };
+        }
+        const conversation = this.services.conversation;
+        if (!conversation) throw new AppError('CAPABILITY_UNSUPPORTED', 'conversation service is unavailable');
+        const result = await conversation.pollBilibili({
+          principal,
+          trigger: sourceKind,
+          mode: request.mode
+        });
+        return { executionMode: request.mode, result };
+      }
+      case 'memory.add': {
+        const memory = this.services.memory;
+        if (!memory) throw new AppError('CAPABILITY_UNSUPPORTED', 'memory service is unavailable');
+        return { executionMode: 'go', result: await memory.add(request.input, principal, humanContext) };
+      }
+      case 'memory.revise': {
+        const memory = this.services.memory;
+        if (!memory) throw new AppError('CAPABILITY_UNSUPPORTED', 'memory service is unavailable');
+        return { executionMode: 'go', result: await memory.revise(request.input, principal, humanContext) };
+      }
+      case 'memory.supersede': {
+        const memory = this.services.memory;
+        if (!memory) throw new AppError('CAPABILITY_UNSUPPORTED', 'memory service is unavailable');
+        return { executionMode: 'go', result: await memory.supersede(request.input, principal, humanContext) };
+      }
+      case 'memory.revoke': {
+        const memory = this.services.memory;
+        if (!memory) throw new AppError('CAPABILITY_UNSUPPORTED', 'memory service is unavailable');
+        return { executionMode: 'go', result: await memory.revoke(request.input, principal, humanContext) };
+      }
+      case 'memory.tombstone': {
+        const memory = this.services.memory;
+        if (!memory) throw new AppError('CAPABILITY_UNSUPPORTED', 'memory service is unavailable');
+        return { executionMode: 'go', result: await memory.tombstone(request.input, principal, humanContext) };
+      }
+      case 'memory.rebuild-facts': {
+        const memory = this.services.memory;
+        if (!memory) throw new AppError('CAPABILITY_UNSUPPORTED', 'memory service is unavailable');
+        return { executionMode: 'go', result: await memory.rebuildFacts({ scope: request.input.scope || null, principal }) };
+      }
+      case 'memory.query': {
+        const memory = this.services.memory;
+        if (!memory) throw new AppError('CAPABILITY_UNSUPPORTED', 'memory service is unavailable');
+        const queryInput = request.input && typeof request.input === 'object' ? request.input : {};
+        const isOwner =
+          principal.kind === 'human' && principal.role === 'owner' && principal.scopes?.includes('*');
+        return {
+          executionMode: 'dry',
+          result: await memory.retrieve(
+            {
+              scopes: queryInput.scopes,
+              channel: queryInput.channel ?? null,
+              group: queryInput.group === true,
+              allowPrivate: queryInput.allowPrivate !== false,
+              kinds: queryInput.kinds ?? null,
+              tags: queryInput.tags ?? null,
+              limit: queryInput.limit ?? null,
+              includeUnverified: isOwner && queryInput.includeUnverified === true,
+              auditDenied: true
+            },
+            principal
+          )
+        };
       }
       case 'comment.draft': {
         const comments = this.services.comments;

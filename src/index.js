@@ -22,6 +22,8 @@ import { PublisherModule } from './modules/publisher.js';
 import { CommandService } from './command-service.js';
 import { Coordinator } from './coordinator.js';
 import { SchedulerControlService } from './scheduler-control.js';
+import { MemoryService } from './memory.js';
+import { ConversationModule } from './modules/conversation.js';
 import { LocalExecutionBackend } from './adapters/execution/local.js';
 import { BackupPolicyService, BackupService, BackupScheduler, RecoveryService } from './backup-recovery.js';
 import { ensureDir, randomId } from './utils.js';
@@ -389,6 +391,28 @@ export async function createRuntime(options = {}) {
     logger,
     hooks: hooks.publisher
   });
+  const memory = new MemoryService({
+    store,
+    configService,
+    journal,
+    humanProof,
+    now,
+    logger
+  });
+  memory.setRevocationSyncHook((payload) => backupService.syncMemoryRevocations(payload));
+  const conversation = new ConversationModule({
+    store,
+    configService,
+    agent,
+    memory,
+    adapter: bilibiliAdapter,
+    comments,
+    directMessages,
+    effectGateway,
+    rateLimiter,
+    now,
+    logger
+  });
   const coordinator = new Coordinator({
     store,
     taskManager,
@@ -401,6 +425,7 @@ export async function createRuntime(options = {}) {
     production,
     publisher,
     agent,
+    conversation,
     now,
     logger
   });
@@ -421,6 +446,8 @@ export async function createRuntime(options = {}) {
       diary,
       production,
       publisher,
+      conversation,
+      memory,
       configService
     }
   });
@@ -456,6 +483,7 @@ export async function createRuntime(options = {}) {
         effectGateway,
         configService,
         channel: imAdapter,
+        conversation,
         now,
         logger
       });
@@ -544,7 +572,7 @@ export async function createRuntime(options = {}) {
     ticks: 0,
     start() {
       const current = configService.get();
-      if (this.timer || !['browse', 'comments', 'directMessages', 'diary', 'production', 'publishing', 'im'].some(key => current[key].enabled)) return;
+      if (this.timer || !['browse', 'comments', 'directMessages', 'diary', 'production', 'publishing', 'im', 'conversation', 'memory'].some(key => current[key]?.enabled)) return;
       this.timer = setInterval(() => this.tick().catch(error => logger?.warn?.('journal maintenance failed', { code: error.code })), 1000);
       this.timer.unref?.();
     },
@@ -602,6 +630,8 @@ export async function createRuntime(options = {}) {
     diary,
     production,
     publisher,
+    conversation,
+    memory,
     coordinator,
     commandService,
     imAdapter,
@@ -735,7 +765,7 @@ export async function createRuntime(options = {}) {
           error: null
         };
       }
-      const featureKeys = ['browse', 'comments', 'directMessages', 'diary', 'production', 'publishing', 'im'];
+      const featureKeys = ['browse', 'comments', 'directMessages', 'diary', 'production', 'publishing', 'im', 'conversation', 'memory'];
       const enabledChanged = featureKeys.some((key) => Boolean(previous?.[key]?.enabled) !== Boolean(current?.[key]?.enabled));
       if (enabledChanged) {
         await maintenance.stop();
@@ -871,7 +901,12 @@ export async function createRuntime(options = {}) {
         backup: {
           ...(runtime.componentStatus.backup || {}),
           scheduler
-        }
+        },
+        conversation: conversation.status(),
+        memory: await memory.status().catch((error) => ({
+          enabled: currentConfig.memory?.enabled === true,
+          error: { code: error.code || 'DEPENDENCY_UNAVAILABLE', message: sanitizeErrorMessage(error.message) }
+        }))
       },
       backup: {
         status: protection.status,
@@ -1014,6 +1049,38 @@ export function createHttpHandler(runtime) {
           { trusted: true, sourceKind: 'http' }
         );
         return { status: 200, body: result };
+      }
+      if (method === 'POST' && pathname === '/run/conversation') {
+        const mode = explicitMode(body, { required: false, defaultMode: 'dry' });
+        const result = await runtime.commandService.execute(
+          envelope('conversation.poll', body.input || {}, mode),
+          principal,
+          { trusted: true, sourceKind: 'http' }
+        );
+        return { status: 200, body: result };
+      }
+      if (method === 'GET' && pathname === '/memory') {
+        const snapshot = await runtime.store.getSnapshot();
+        const current = runtime.commandService._currentPrincipal(principal, snapshot);
+        runtime.identity.authorize(current, 'memory.read.own');
+        const status = await runtime.memory.status();
+        const scope = request.query?.scope ? String(request.query.scope) : null;
+        if (scope) {
+          const queryResult = await runtime.commandService.execute(
+            envelope(
+              'memory.query',
+              {
+                scopes: [scope],
+                ...(request.query?.limit !== undefined ? { limit: Number(request.query.limit) } : {})
+              },
+              'dry'
+            ),
+            principal,
+            { trusted: true, sourceKind: 'http' }
+          );
+          return { status: 200, body: { accepted: true, status, query: queryResult.result } };
+        }
+        return { status: 200, body: { accepted: true, status } };
       }
       if (method === 'POST' && pathname === '/comments/draft') {
         const result = await runtime.commandService.execute(

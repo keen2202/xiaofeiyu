@@ -11,7 +11,9 @@
     "./contracts": "./src/contracts.js",
     "./bilibili": "./src/bilibili.js",
     "./backup": "./src/backup-recovery.js",
-    "./migration": "./src/migration.js"
+    "./migration": "./src/migration.js",
+    "./memory": "./src/memory.js",
+    "./conversation": "./src/modules/conversation.js"
   },
   "bin": {
     "dsh-bili-unified": "./cli.mjs"
