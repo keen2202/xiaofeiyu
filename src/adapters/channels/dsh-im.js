@@ -185,6 +185,7 @@ export class ImBridge {
     effectGateway = null,
     configService,
     channel,
+    conversation = null,
     now = () => new Date(),
     logger
   } = {}) {
@@ -194,11 +195,13 @@ export class ImBridge {
     this.effectGateway = effectGateway;
     this.configService = configService;
     this.channel = channel;
+    this.conversation = conversation;
     this.now = now;
     this.logger = logger;
     this.started = false;
     this.timer = null;
     this.pumping = null;
+    this._pumpAgain = false;
     this.observeTasks = (tx, previous) => {
       const config = this.configService.get();
       if (!config.im.enabled || !config.im.notifications.enabled) return;
@@ -246,21 +249,28 @@ export class ImBridge {
 
   async pump() {
     if (!this.started) return { sent: 0 };
-    if (this.pumping) return this.pumping;
+    if (this.pumping) {
+      this._pumpAgain = true;
+      return this.pumping;
+    }
+    this._pumpAgain = false;
     this.pumping = (async () => {
-      const state = await this.store.getSnapshot();
       let sent = 0;
-      for (const notification of Object.values(state.outbox).filter(item => item.status === 'pending').slice(0, 20)) {
-        if (!this.started) break;
-        try {
-          await this.dispatchOutbox(notification.id);
-          sent++;
-        } catch (error) {
-          // A blocked pending notification remains queued. Sending/unknown is never retried.
-          if (['RATE_LIMITED', 'QUOTA_EXCEEDED', 'FEATURE_DISABLED', 'BACKUP_UNPROTECTED', 'BACKUP_STALE', 'BACKUP_INVALID'].includes(error.code)) break;
-          this.logger?.warn?.('outbox blocked', { code: error.code, notificationId: notification.id });
+      do {
+        this._pumpAgain = false;
+        const state = await this.store.getSnapshot();
+        for (const notification of Object.values(state.outbox).filter(item => item.status === 'pending').slice(0, 20)) {
+          if (!this.started) break;
+          try {
+            await this.dispatchOutbox(notification.id);
+            sent++;
+          } catch (error) {
+            // A blocked pending notification remains queued. Sending/unknown is never retried.
+            if (['RATE_LIMITED', 'QUOTA_EXCEEDED', 'FEATURE_DISABLED', 'BACKUP_UNPROTECTED', 'BACKUP_STALE', 'BACKUP_INVALID'].includes(error.code)) break;
+            this.logger?.warn?.('outbox blocked', { code: error.code, notificationId: notification.id });
+          }
         }
-      }
+      } while (this.started && this._pumpAgain);
       return { sent };
     })().finally(() => { this.pumping = null; });
     return this.pumping;
@@ -320,6 +330,7 @@ export class ImBridge {
     const dedupeKey = `im:${event.adapterId}:${event.botAccountId}:${event.conversationId}:${event.eventId || 'no-event-id'}`;
     const commandHash = jcsHash({
       action: command.action || 'natural_language',
+      ...(command.structured ? {} : { text: command.candidate }),
       input: command.input,
       mode: command.mode
     });
@@ -340,17 +351,25 @@ export class ImBridge {
       if (existing.status === 'pending') throw new AppError('OPERATION_UNKNOWN', 'IM command is pending inspection; it is not replayed');
       return { ...existing.result, deduplicated: true };
     }
-    if (!event.eventId && !RELIABLE_READ_ACTIONS.has(command.action)) {
+    if (!event.eventId && (!command.structured || !RELIABLE_READ_ACTIONS.has(command.action))) {
       throw new AppError('FORBIDDEN', 'events without a reliable eventId are limited to read-only commands');
     }
     if (!command.structured) {
-      return {
-        accepted: false,
-        candidate: true,
-        taskId: null,
-        message: 'Natural-language input only produces a candidate; send a structured command to create a task.',
-        candidateText: command.candidate
-      };
+      const chatEnabled = Boolean(
+        config.conversation?.enabled &&
+        config.conversation?.im?.enabled &&
+        this.conversation
+      );
+      if (!chatEnabled) {
+        return {
+          accepted: false,
+          candidate: true,
+          taskId: null,
+          message: 'Natural-language input only produces a candidate; send a structured command to create a task.',
+          candidateText: command.candidate
+        };
+      }
+      return this._ingestChat({ event, command, dedupeKey, commandHash, config });
     }
     const bindingResolution = await this.store.transaction(async (draft, tx) =>
       this.identity.resolveImPrincipal(tx, {
@@ -484,6 +503,183 @@ export class ImBridge {
       deduplicated: false,
       principalId: principal.id
     };
+  }
+
+  async _ingestChat({ event, command, dedupeKey, commandHash, config }) {
+    const bindingResolution = await this.store.transaction(async (draft, tx) =>
+      this.identity.resolveImPrincipal(tx, {
+        adapterId: event.adapterId,
+        botAccountId: event.botAccountId,
+        senderRef: event.senderRef,
+        conversationId: event.conversationId
+      })
+    );
+    const principal = bindingResolution.principal;
+    const binding = bindingResolution.binding;
+    if (!principal.scopes?.includes('*') && !principal.scopes?.includes('im.chat')) {
+      throw new AppError('FORBIDDEN', 'IM binding lacks im.chat scope');
+    }
+    if (config.conversation.im.privateOnly && event.group === true) {
+      return {
+        accepted: false,
+        candidate: true,
+        taskId: null,
+        skipped: true,
+        reason: 'group_not_allowed'
+      };
+    }
+
+    const runLocked = async () => {
+      const existing = (await this.store.getSnapshot()).inboxKeys[dedupeKey];
+      if (existing) {
+        if (existing.commandHash !== commandHash) {
+          throw new AppError('IDEMPOTENCY_CONFLICT', 'same IM event id received with different command');
+        }
+        if (existing.status === 'failed') {
+          throw new AppError(existing.error?.code || 'OPERATION_UNKNOWN', existing.error?.message || 'IM command failed');
+        }
+        if (existing.status === 'pending') {
+          throw new AppError('OPERATION_UNKNOWN', 'IM command is pending inspection; it is not replayed');
+        }
+        return { ...existing.result, deduplicated: true };
+      }
+
+      await this.conversation.precheckImChat({ event, binding, principal });
+
+      await this.store.transaction(async (draft, tx) => {
+        if (draft.inboxKeys[dedupeKey]) {
+          throw new AppError('DUPLICATE_OPERATION', 'concurrent IM event processing', { retryable: true });
+        }
+        draft.inboxKeys[dedupeKey] = {
+          key: dedupeKey,
+          kind: 'chat',
+          adapterId: event.adapterId,
+          botAccountId: event.botAccountId,
+          conversationId: event.conversationId,
+          senderRef: event.senderRef,
+          eventId: event.eventId || null,
+          commandHash,
+          status: 'pending',
+          taskId: null,
+          result: null,
+          createdAt: nowIso(this.now),
+          updatedAt: nowIso(this.now)
+        };
+        tx.appendEvent({
+          type: 'im.chat.received',
+          actor: principal.id,
+          payload: {
+            adapterId: event.adapterId,
+            conversationId: event.conversationId,
+            commandHash,
+            textLength: command.candidate.length
+          }
+        });
+      });
+
+      let reply;
+      try {
+        reply = await this.conversation.handleImMessage({ event, binding, principal, locked: true });
+        if (reply.skipped || !reply.text) {
+          const skippedResult = {
+            accepted: false,
+            taskId: null,
+            skipped: true,
+            reason: reply.reason || 'skipped',
+            notificationId: null
+          };
+          await this.store.transaction(async (draft) => {
+            const record = draft.inboxKeys[dedupeKey];
+            if (!record) return;
+            record.status = 'accepted';
+            record.result = skippedResult;
+            record.updatedAt = nowIso(this.now);
+          });
+          return { ...skippedResult, deduplicated: false, principalId: principal.id };
+        }
+
+        const committed = await this.store.transaction(async (draft, tx) => {
+          const currentBinding = draft.bindings[binding.bindingId];
+          if (imBindingFailure(draft, currentBinding, {
+            adapterId: event.adapterId,
+            botAccountId: event.botAccountId,
+            senderRef: event.senderRef,
+            conversationId: event.conversationId
+          })) {
+            throw new AppError('FORBIDDEN', 'IM binding became unavailable before reply enqueue');
+          }
+          if (!currentBinding.scopes?.includes('im.chat')) {
+            throw new AppError('FORBIDDEN', 'IM binding lost im.chat scope before reply enqueue');
+          }
+          this.conversation.assertImRateLimits?.(draft, { event });
+          const notification = this.effectGateway.appendNotification(tx, {
+            taskId: null,
+            taskRevision: null,
+            bindingId: binding.bindingId,
+            conversationId: event.conversationId,
+            summary: reply.text,
+            maxSummaryChars: config.conversation.maxReplyChars,
+            actor: principal.id,
+            deferred: true
+          });
+          this.conversation.recordImRateLimit(draft, { event });
+          const resultPayload = {
+            accepted: true,
+            taskId: null,
+            status: 'replied',
+            executionMode: 'go',
+            notificationId: notification.id,
+            replyHash: jcsHash(reply.text)
+          };
+          const record = draft.inboxKeys[dedupeKey];
+          if (record) {
+            record.status = 'accepted';
+            record.result = resultPayload;
+            record.updatedAt = nowIso(this.now);
+          }
+          tx.appendEvent({
+            type: 'im.chat.replied',
+            actor: principal.id,
+            payload: {
+              adapterId: event.adapterId,
+              conversationId: event.conversationId,
+              notificationId: notification.id,
+              replyHash: resultPayload.replyHash,
+              replyChars: reply.text.length,
+              usage: reply.usage || null,
+              memoryHintIds: reply.memoryHintIds || []
+            }
+          });
+          return resultPayload;
+        });
+
+        if (this.started) {
+          await this.pump().catch((error) =>
+            this.logger?.warn?.('immediate chat outbox pump failed', { code: error?.code || null })
+          );
+        }
+        return {
+          ...committed,
+          replyText: reply.text,
+          deduplicated: false,
+          principalId: principal.id
+        };
+      } catch (error) {
+        await this.store.transaction(async (draft) => {
+          const record = draft.inboxKeys[dedupeKey];
+          if (!record) return;
+          record.status = 'failed';
+          record.error = { code: error.code || 'DEPENDENCY_UNAVAILABLE', message: truncateText(error.message, 500) };
+          record.updatedAt = nowIso(this.now);
+        }).catch(() => {});
+        throw error;
+      }
+    };
+
+    if (typeof this.conversation.withImSessionLock === 'function') {
+      return this.conversation.withImSessionLock({ event, principal }, runLocked);
+    }
+    return runLocked();
   }
 
   async dispatchOutbox(notificationId) {
