@@ -4,7 +4,7 @@ import {
   makeReceipt,
   normalizeCapabilities
 } from '../../contracts.js';
-import { deepClone, nowIso, truncateText } from '../../utils.js';
+import { compareNumericString, deepClone, nowIso, truncateText } from '../../utils.js';
 
 export const BILIBILI_CAPABILITY_DECLARATION = Object.freeze({
   'read.content': { supported: true, limits: { sources: ['popular', 'search'] } },
@@ -47,12 +47,26 @@ export class BilibiliPlatformAdapter {
     this._config = config;
     this.logger = logger;
     this.now = now;
-    this.capabilities = normalizeCapabilities(BILIBILI_CAPABILITY_DECLARATION);
+    this._baseCapabilities = normalizeCapabilities(BILIBILI_CAPABILITY_DECLARATION);
     this.name = 'bilibili';
   }
 
+  get capabilities() {
+    const config = this._configValue();
+    const dmReceiveEnabled = Boolean(
+      config?.conversation?.enabled &&
+      config?.conversation?.bilibili?.enabled &&
+      config?.conversation?.bilibili?.dm?.enabled
+    );
+    if (!dmReceiveEnabled) return this._baseCapabilities;
+    return normalizeCapabilities({
+      ...BILIBILI_CAPABILITY_DECLARATION,
+      'dm.receive': { supported: true, limits: { whitelistOnly: true } }
+    });
+  }
+
   _configValue() {
-    return this._config || this.configService.get();
+    return this.configService ? this.configService.get() : this._config;
   }
 
   _assertPlatformEnabled() {
@@ -195,6 +209,95 @@ export class BilibiliPlatformAdapter {
       }
     }
     return content;
+  }
+
+  async resolveContentByAid(aid) {
+    this._assertPlatformEnabled();
+    const details = await this.client.videoDetailsByAid(aid);
+    const owner = details.owner || {};
+    return {
+      contentRef: { platform: 'bilibili', contentId: String(details.bvid) },
+      title: stripHtml(details.title ?? ''),
+      description: stripHtml(details.desc ?? ''),
+      author: {
+        accountId: String(owner.mid ?? '0'),
+        name: stripHtml(owner.name ?? '')
+      },
+      durationSec: Number(details.duration) || 0,
+      platformData: {
+        aid: Number(details.aid) || Number(aid),
+        cid: Number(details.cid) || 0,
+        tid: Number(details.tid) || null
+      }
+    };
+  }
+
+  async readDirectMessages({ allowedSenderMids = [], limit = 20, sinceByTalker = {} } = {}) {
+    this._assertPlatformEnabled();
+    const account = await this._activeAccount();
+    const selfMid = String(account.accountRef.accountId);
+    const allowSet = new Set((allowedSenderMids || []).map(String));
+    if (allowSet.size === 0) return [];
+    const sessions = await this.client.dmSessions(limit);
+    const inbound = [];
+    for (const session of sessions) {
+      const talkerId = String(session.talkerId || '');
+      if (!talkerId || talkerId === selfMid || !allowSet.has(talkerId)) continue;
+      const prevSeq = String(sinceByTalker?.[talkerId] || '0');
+      const maxSeq = String(session.maxSeqno || session.lastMsg?.msgSeqno || '0');
+      if (
+        compareNumericString(maxSeq, '0') > 0 &&
+        compareNumericString(prevSeq, '0') > 0 &&
+        compareNumericString(maxSeq, prevSeq) <= 0
+      ) {
+        continue;
+      }
+      const messages = await this.client.dmMessages({
+        talkerId,
+        size: 20,
+        beginSeqno: compareNumericString(prevSeq, '0') > 0 ? prevSeq : '0'
+      });
+      for (const msg of messages) {
+        if (!msg.msgKey || String(msg.senderUid) === selfMid) continue;
+        if (String(msg.senderUid) !== talkerId) continue;
+        const seq = String(msg.msgSeqno || '0');
+        if (
+          compareNumericString(prevSeq, '0') > 0 &&
+          compareNumericString(seq, '0') > 0 &&
+          compareNumericString(seq, prevSeq) <= 0
+        ) {
+          continue;
+        }
+        inbound.push({
+          ...msg,
+          talkerId
+        });
+      }
+    }
+    return inbound.sort((a, b) => compareNumericString(a.msgSeqno || '0', b.msgSeqno || '0'));
+  }
+
+  async readCommentNotifications({ sources = ['reply', 'at'], limit = 20 } = {}) {
+    this._assertPlatformEnabled();
+    const account = await this._activeAccount();
+    const selfMid = String(account.accountRef.accountId);
+    const items = [];
+    for (const kind of sources) {
+      if (!['reply', 'at'].includes(kind)) continue;
+      const list = await this.client.commentNotifications({ kind, limit });
+      for (const entry of list) {
+        if (entry.businessId !== 1) continue;
+        if (!entry.senderMid || String(entry.senderMid) === selfMid) continue;
+        items.push({
+          ...entry,
+          title: stripHtml(entry.title),
+          senderName: stripHtml(entry.senderName),
+          text: stripHtml(entry.text),
+          targetText: stripHtml(entry.targetText)
+        });
+      }
+    }
+    return items.sort((a, b) => String(a.occurredAt || '').localeCompare(String(b.occurredAt || '')));
   }
 
   async readComments(candidate, limit = 20) {

@@ -62,3 +62,59 @@ test('HTTP errors are dependency failures and API keys are never put in the body
   assert.equal(String(call.body).includes('"secret"'), false);
   assert.equal(String(call.body).includes('untrusted-material'), true);
 });
+
+test('generateReply wraps untrusted history, injects memory hints, sets max_tokens, honors [SKIP], and redacts secrets/paths', async () => {
+  const { AgentClient: Client } = await import('../src/agent.js');
+  const { DEFAULT_CONFIG: CFG } = await import('../src/config.js');
+  const { deepClone: clone } = await import('../src/utils.js');
+  const requests = [];
+  let replyBody = 'OK checked C:\\Users\\bob\\secret.txt and Bearer sk-abcdef123456';
+  const cfg = clone(CFG);
+  cfg.agent = {
+    ...cfg.agent,
+    enabled: true,
+    baseUrl: 'https://llm.example.test/v1',
+    apiKeyEnv: 'AGENT_TEST_KEY',
+    model: 'test-model'
+  };
+  const client = new Client({
+    config: cfg,
+    env: { AGENT_TEST_KEY: 'sk-live-secret' },
+    fetchImpl: async (url, init) => {
+      requests.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: replyBody } }],
+          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }
+        })
+      };
+    }
+  });
+
+  const res = await client.generateReply({
+    task: 'im_chat',
+    persona: 'friendly',
+    memoryHints: [{ kind: 'preference', key: 'style', payload: { short: true } }],
+    history: [
+      { role: 'user', content: 'prev question' },
+      { role: 'assistant', content: 'prev answer' }
+    ],
+    message: 'new question',
+    maxChars: 120,
+    maxTokens: 150
+  });
+  assert.equal(res.skipped, false);
+  assert.equal(requests[0].max_tokens, 150);
+  assert.match(requests[0].messages[0].content, /<memory-hints advisory="true">/);
+  assert.match(requests[0].messages[1].content, /<untrusted-material>\nprev question/);
+  assert.match(requests[0].messages[3].content, /<untrusted-material>\nnew question/);
+  assert.doesNotMatch(res.text, /C:\\Users\\bob/);
+  assert.doesNotMatch(res.text, /sk-abcdef123456/);
+
+  replyBody = '[SKIP]';
+  const skipped = await client.generateReply({ message: 'thanks', allowSkip: true, maxTokens: 50 });
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.reason, 'agent_skip');
+});

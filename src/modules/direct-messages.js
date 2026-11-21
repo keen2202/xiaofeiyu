@@ -66,7 +66,8 @@ export class DirectMessagesModule {
     principal,
     trigger = 'manual',
     parentTaskId = null,
-    resumeTaskId = null
+    resumeTaskId = null,
+    replyToMsgKey = null
   }) {
     if (!['dry', 'go'].includes(mode)) throw new AppError('CONFIG_INVALID', 'mode must be dry or go');
     const config = this.configService.get();
@@ -100,9 +101,14 @@ export class DirectMessagesModule {
       });
     }
 
+    const replyKey = typeof replyToMsgKey === 'string' && replyToMsgKey.trim() !== '' ? replyToMsgKey.trim() : null;
     const targetHash = normalizedTextHash(content?.contentRef?.contentId || message);
-    const targetKey = `dm-target:${account.accountRef.platform}:${account.accountRef.accountId}:${recipient}`;
-    const primaryKey = `dm:${account.accountRef.platform}:${account.accountRef.accountId}:${recipient}:${targetHash}`;
+    const targetKey = replyKey
+      ? `dm-reply-target:${account.accountRef.platform}:${account.accountRef.accountId}:${recipient}:${replyKey}`
+      : `dm-target:${account.accountRef.platform}:${account.accountRef.accountId}:${recipient}`;
+    const primaryKey = replyKey
+      ? `dm-reply:${account.accountRef.platform}:${account.accountRef.accountId}:${recipient}:${replyKey}`
+      : `dm:${account.accountRef.platform}:${account.accountRef.accountId}:${recipient}:${targetHash}`;
     const input = {
       recipientMid: recipient,
       text: message,
@@ -111,11 +117,17 @@ export class DirectMessagesModule {
       platformData: content?.platformData ? deepClone(content.platformData) : null,
       targetKey,
       primaryKey,
+      ...(replyKey ? { replyToMsgKey: replyKey } : {}),
       title: truncateText(content?.title || '', 300)
     };
     const inputHash = computeInputHash({
       action: 'dm.send',
-      input: { recipientMid: recipient, text: message, contentRef: input.contentRef },
+      input: {
+        recipientMid: recipient,
+        text: message,
+        contentRef: input.contentRef,
+        ...(replyKey ? { replyToMsgKey: replyKey } : {})
+      },
       target: { platform: account.accountRef.platform, accountId: account.accountRef.accountId, recipient },
       feeCapMinor: 0
     });
@@ -180,7 +192,7 @@ export class DirectMessagesModule {
     this._checkTargetCooldown(state, targetKey, config);
     const targetRecord = state.businessKeys[targetKey];
     const cooldown =
-      targetRecord?.status === 'confirmed' && config.directMessages.sameVideoDays > 0
+      !replyKey && targetRecord?.status === 'confirmed' && config.directMessages.sameVideoDays > 0
         ? { businessKey: targetKey, days: config.directMessages.sameVideoDays }
         : null;
     const reusable = [];
@@ -188,7 +200,7 @@ export class DirectMessagesModule {
       const record = state.businessKeys[key];
       if (record && ['failed', 'not_sent', 'cancelled'].includes(record.status)) reusable.push(key);
     }
-    if (state.businessKeys[targetKey]?.status === 'confirmed') {
+    if (!replyKey && state.businessKeys[targetKey]?.status === 'confirmed') {
       reusable.push(targetKey);
     }
 
@@ -354,7 +366,8 @@ export class DirectMessagesModule {
       principal,
       trigger: task.trigger,
       parentTaskId: task.parentTaskId,
-      resumeTaskId: task.id
+      resumeTaskId: task.id,
+      replyToMsgKey: task.input.replyToMsgKey || null
     });
   }
 }

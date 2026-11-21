@@ -61,12 +61,16 @@ export class CommentsModule {
     return message;
   }
 
-  _targetKeys(account, candidate, textHash) {
+  _targetKeys(account, candidate, textHash, parent = 0) {
     const platform = candidate.contentRef.platform;
     const contentId = candidate.contentRef.contentId;
+    const parentId = Number(parent) || 0;
     return {
       primary: `comment:${platform}:${account.accountRef.accountId}:${contentId}:${textHash}`,
-      target: `comment-target:${platform}:${account.accountRef.accountId}:${contentId}`,
+      target:
+        parentId > 0
+          ? `comment-reply-target:${platform}:${account.accountRef.accountId}:${contentId}:${parentId}`
+          : `comment-target:${platform}:${account.accountRef.accountId}:${contentId}`,
       text: `comment-text:${platform}:${account.accountRef.accountId}:${textHash}`
     };
   }
@@ -180,7 +184,7 @@ export class CommentsModule {
     }
     const message = this._prepareText(text, config, resolved);
     const textHash = normalizedTextHash(message);
-    const keys = this._targetKeys(account, resolved, textHash);
+    const keys = this._targetKeys(account, resolved, textHash, parent);
     const input = {
       contentRef: resolved.contentRef,
       platformData: deepClone(resolved.platformData),

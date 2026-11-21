@@ -1,6 +1,22 @@
 import { AppError } from './errors.js';
-import { makeReceipt } from './contracts.js';
-import { md5Hex, nowIso } from './utils.js';
+import { BVID_PATTERN, makeReceipt } from './contracts.js';
+import { compareNumericString, md5Hex, nowIso } from './utils.js';
+
+const BILI_BIGINT_JSON_KEYS = new Set(['msg_key', 'msgKey', 'msg_seqno', 'ack_seqno', 'max_seqno', 'min_seqno']);
+
+function parseBilibiliJson(text) {
+  return JSON.parse(text, (key, value, context) => {
+    if (
+      BILI_BIGINT_JSON_KEYS.has(key) &&
+      typeof value === 'number' &&
+      context?.source &&
+      /^-?\d+$/.test(context.source)
+    ) {
+      return context.source;
+    }
+    return value;
+  });
+}
 
 export const BILI_ALLOWED_COOKIE_HOSTS = Object.freeze(['api.bilibili.com', 'api.vc.bilibili.com']);
 export const BILI_RISK_CODES = Object.freeze([-412, -352, -799, -509, -10403]);
@@ -369,7 +385,7 @@ export class BilibiliClient {
       }
       let json = null;
       try {
-        json = JSON.parse(text);
+        json = parseBilibiliJson(text);
       } catch {
         json = null;
       }
@@ -512,6 +528,135 @@ export class BilibiliClient {
     const json = await this._request(url.toString(), { read: true });
     if (!json.data?.bvid) throw new AppError('BILI_API_ERROR', 'video details are unavailable');
     return json.data;
+  }
+
+  async videoDetailsByAid(aid) {
+    const numericAid = Number(aid);
+    if (!Number.isSafeInteger(numericAid) || numericAid <= 0) {
+      throw new AppError('INPUT_REQUIRED', 'valid positive aid is required');
+    }
+    const wbi = await this._wbiKeys();
+    const params = signWbi({ aid: String(numericAid) }, wbi.wbi_img, this.now());
+    const url = new URL('https://api.bilibili.com/x/web-interface/wbi/view');
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+    const json = await this._request(url.toString(), { read: true });
+    if (!json.data?.bvid) throw new AppError('BILI_API_ERROR', 'video details are unavailable');
+    return json.data;
+  }
+
+  _normalizeDmMessage(raw) {
+    const msgType = Number(raw?.msg_type) || 0;
+    let text = '';
+    if (msgType === 1 && typeof raw?.content === 'string') {
+      try {
+        const parsed = JSON.parse(raw.content);
+        if (typeof parsed?.content === 'string') text = parsed.content;
+      } catch {
+        text = '';
+      }
+    }
+    const ts = Number(raw?.timestamp);
+    return {
+      msgKey: String(raw?.msg_key ?? raw?.msgKey ?? ''),
+      msgSeqno: String(raw?.msg_seqno ?? '0'),
+      senderUid: String(raw?.sender_uid ?? ''),
+      receiverId: String(raw?.receiver_id ?? ''),
+      msgType,
+      timestampSec: Number.isFinite(ts) ? ts : 0,
+      occurredAt: Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString() : null,
+      text
+    };
+  }
+
+  async dmSessions(limit = 20) {
+    const url = new URL('https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions');
+    url.searchParams.set('session_type', '1');
+    url.searchParams.set('group_id', '0');
+    url.searchParams.set('count', String(Math.max(1, Math.min(Number(limit) || 20, 50))));
+    url.searchParams.set('filter_anti_disturb', '0');
+    url.searchParams.set('sort_rule', '2');
+    url.searchParams.set('mobi_app', 'web');
+    const json = await this._request(url.toString(), { read: true });
+    const list = Array.isArray(json.data?.session_list) ? json.data.session_list : [];
+    return list.map((entry) => {
+      const last = entry?.last_msg || null;
+      const lastMsg = last && (last.msg_key !== undefined || last.msgKey !== undefined)
+        ? this._normalizeDmMessage(last)
+        : null;
+      return {
+        talkerId: String(entry?.talker_id ?? ''),
+        sessionType: Number(entry?.session_type) || 1,
+        unreadCount: Number(entry?.unread_count) || 0,
+        ackSeqno: String(entry?.ack_seqno ?? '0'),
+        maxSeqno: String(entry?.max_seqno ?? lastMsg?.msgSeqno ?? '0'),
+        lastMsg
+      };
+    });
+  }
+
+  async dmMessages({ talkerId, size = 20, beginSeqno = 0 } = {}) {
+    if (!talkerId || !/^\d+$/.test(String(talkerId))) {
+      throw new AppError('INPUT_REQUIRED', 'valid talkerId is required');
+    }
+    const url = new URL('https://api.vc.bilibili.com/svr_sync/v1/svr_sync/fetch_session_msgs');
+    url.searchParams.set('talker_id', String(talkerId));
+    url.searchParams.set('session_type', '1');
+    url.searchParams.set('size', String(Math.max(1, Math.min(Number(size) || 20, 50))));
+    if (compareNumericString(beginSeqno, '0') > 0) {
+      url.searchParams.set('begin_seqno', String(beginSeqno));
+    }
+    const json = await this._request(url.toString(), { read: true });
+    const rawList = Array.isArray(json.data?.messages)
+      ? json.data.messages
+      : Array.isArray(json.data?.session_msgs)
+        ? json.data.session_msgs
+        : [];
+    return rawList.map((entry) => this._normalizeDmMessage(entry));
+  }
+
+  async commentNotifications({ kind = 'reply', limit = 20 } = {}) {
+    if (!['reply', 'at'].includes(kind)) {
+      throw new AppError('INPUT_REQUIRED', 'notification kind must be reply or at');
+    }
+    const url = new URL(`https://api.bilibili.com/x/msgfeed/${kind}`);
+    url.searchParams.set('build', '0');
+    url.searchParams.set('mobi_app', 'web');
+    const json = await this._request(url.toString(), { read: true });
+    const items = Array.isArray(json.data?.items) ? json.data.items : [];
+    const max = Math.max(1, Math.min(Number(limit) || 20, 50));
+    return items.slice(0, max).map((entry) => {
+      const detail = entry?.item || {};
+      const user = entry?.user || {};
+      const uri = String(detail.uri || detail.native_uri || '');
+      let bvid = typeof detail.bvid === 'string' ? detail.bvid : '';
+      if (!bvid && uri) {
+        const match = uri.match(new RegExp(BVID_PATTERN.source));
+        if (match) bvid = match[0];
+      }
+      const ts = Number(kind === 'at' ? entry.at_time : entry.reply_time);
+      const rootId = Number(detail.root_id) || 0;
+      const sourceId = Number(detail.source_id) || 0;
+      return {
+        id: String(entry.id ?? ''),
+        kind,
+        businessId: Number(detail.business_id) || 0,
+        type: String(detail.type || ''),
+        aid: Number(detail.subject_id) || 0,
+        bvid: bvid || null,
+        root: rootId > 0 ? rootId : sourceId,
+        parent: sourceId,
+        rootId,
+        sourceId,
+        targetId: Number(detail.target_id) || 0,
+        title: String(detail.title || ''),
+        uri,
+        senderMid: String(user.mid ?? ''),
+        senderName: String(user.nickname ?? ''),
+        text: String(detail.source_content ?? ''),
+        targetText: String(detail.target_reply_content ?? ''),
+        occurredAt: Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString() : null
+      };
+    });
   }
 
   async subtitles({ bvid, cid }) {
