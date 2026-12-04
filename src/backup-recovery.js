@@ -26,6 +26,7 @@ import {
   isProcessAlive,
   getProcessStartMs,
   jcsHash,
+  mapWithConcurrency,
   normalizeText,
   nowIso,
   pathExists,
@@ -272,11 +273,35 @@ export function computeSnapshotHash(manifest) {
   return jcsHash({ manifestWithoutSnapshotHash: without, files: manifest.files });
 }
 
-async function writeFileEntry(tmpDir, relativePath, sourceFile, { role, artifactId = null, required = true, maxBytes = null } = {}) {
+async function ensureDirCached(dir, dirPromises) {
+  if (!dirPromises) {
+    await ensureDir(dir);
+    return;
+  }
+  let promise = dirPromises.get(dir);
+  if (!promise) {
+    promise = ensureDir(dir).catch((error) => {
+      dirPromises.delete(dir);
+      throw error;
+    });
+    dirPromises.set(dir, promise);
+  }
+  await promise;
+}
+
+async function writeFileEntry(
+  tmpDir,
+  relativePath,
+  sourceFile,
+  { role, artifactId = null, required = true, maxBytes = null, dirPromises = null } = {}
+) {
   if (!isSafeRelativePath(relativePath)) throw new AppError('BACKUP_INVALID', 'unsafe backup path');
   const target = resolveInside(tmpDir, relativePath);
-  await ensureDir(path.dirname(target));
-  const copied = await copyFileWithHash(sourceFile, target, { maxBytes: maxBytes ?? Number.MAX_SAFE_INTEGER });
+  await ensureDirCached(path.dirname(target), dirPromises);
+  const copied = await copyFileWithHash(sourceFile, target, {
+    maxBytes: maxBytes ?? Number.MAX_SAFE_INTEGER,
+    skipEnsureDir: true
+  });
   return {
     path: relativePath,
     role,
@@ -293,11 +318,18 @@ async function listBackupFiles(root, prefix = '') {
   for (const entry of entries) {
     const relative = prefix ? path.posix.join(prefix, entry.name) : entry.name;
     const absolute = path.join(root, entry.name);
-    const lstat = await fsp.lstat(absolute);
-    if (lstat.isSymbolicLink()) throw new AppError('BACKUP_INVALID', 'backup contains a symbolic link');
-    if (lstat.isDirectory()) files.push(...(await listBackupFiles(absolute, relative)));
-    else if (lstat.isFile()) files.push(relative);
-    else throw new AppError('BACKUP_INVALID', 'backup contains a non-regular entry');
+    if (entry.isSymbolicLink()) throw new AppError('BACKUP_INVALID', 'backup contains a symbolic link');
+    if (entry.isDirectory()) {
+      files.push(...(await listBackupFiles(absolute, relative)));
+    } else if (entry.isFile()) {
+      files.push(relative);
+    } else {
+      const lstat = await fsp.lstat(absolute);
+      if (lstat.isSymbolicLink()) throw new AppError('BACKUP_INVALID', 'backup contains a symbolic link');
+      if (lstat.isDirectory()) files.push(...(await listBackupFiles(absolute, relative)));
+      else if (lstat.isFile()) files.push(relative);
+      else throw new AppError('BACKUP_INVALID', 'backup contains a non-regular entry');
+    }
   }
   return files;
 }
@@ -341,12 +373,15 @@ export async function verifyBackupDirectory(dir, { now = () => new Date() } = {}
     }
   }
   const seen = new Set();
+  const verifiedEntries = [];
   for (const entry of manifest.files) {
     if (!entry || !isSafeRelativePath(entry.path) || seen.has(entry.path)) {
       throw new AppError('BACKUP_INVALID', 'backup file list has an unsafe/duplicate path');
     }
     seen.add(entry.path);
-    const file = resolveInside(dir, entry.path);
+    verifiedEntries.push({ entry, file: resolveInside(dir, entry.path) });
+  }
+  await mapWithConcurrency(verifiedEntries, 8, async ({ entry, file }) => {
     const stat = await fsp.lstat(file).catch(() => null);
     if (!stat || !stat.isFile() || stat.isSymbolicLink()) {
       throw new AppError('BACKUP_INVALID', 'backup file is missing or not a regular file', {
@@ -360,7 +395,7 @@ export async function verifyBackupDirectory(dir, { now = () => new Date() } = {}
     if (hash !== entry.sha256) {
       throw new AppError('BACKUP_INVALID', 'backup file hash mismatch', { details: { path: entry.path } });
     }
-  }
+  });
   if (computeSnapshotHash(manifest) !== manifest.snapshotHash) {
     throw new AppError('BACKUP_INVALID', 'snapshotHash does not match the manifest/files');
   }
@@ -860,6 +895,7 @@ export class BackupService {
     let publishedToIndex = false;
     try {
       await ensureDir(tmpDir);
+      const dirPromises = new Map([[tmpDir, Promise.resolve()]]);
       const files = [];
       const stateJson = `${JSON.stringify(capture.state, null, 2)}\n`;
       await atomicWriteFile(path.join(tmpDir, 'state.json'), stateJson);
@@ -872,18 +908,23 @@ export class BackupService {
       });
       const currentSegments = Object.values(capture.state.journalSegments || {})
         .sort((a, b) => a.historyEpoch.localeCompare(b.historyEpoch) || a.startSeq - b.startSeq);
+      const validatedSegments = [];
       for (const segment of currentSegments) {
         if (!isSafeRelativePath(segment.relativePath)) {
           throw new AppError('JOURNAL_CORRUPTED', 'journal segment path is unsafe');
         }
         const source = resolveInside(this.journalDir, segment.relativePath);
         if (!(await pathExists(source))) throw new AppError('JOURNAL_CORRUPTED', 'journal segment is missing');
-        const entry = await writeFileEntry(tmpDir, path.posix.join('journal', segment.relativePath), source, {
-          role: 'journal',
-          required: true
-        });
-        files.push(entry);
+        validatedSegments.push({ segment, source });
       }
+      const segmentEntries = await mapWithConcurrency(validatedSegments, 4, ({ segment, source }) =>
+        writeFileEntry(tmpDir, path.posix.join('journal', segment.relativePath), source, {
+          role: 'journal',
+          required: true,
+          dirPromises
+        })
+      );
+      files.push(...segmentEntries);
       const pendingCount = Object.keys(capture.state.journalPending || {}).length;
       const artifactIds = Object.keys(capture.state.artifacts || {});
       const includedArtifacts = [];
@@ -903,7 +944,7 @@ export class BackupService {
             tmpDir,
             path.posix.join('artifacts', artifact.relativePath),
             source,
-            { role: 'artifact', artifactId, required: true }
+            { role: 'artifact', artifactId, required: true, dirPromises }
           );
           if (entry.sha256 !== artifact.sha256 || entry.sizeBytes !== artifact.sizeBytes) {
             throw new AppError('BACKUP_INVALID', 'artifact bytes do not match the ledger');

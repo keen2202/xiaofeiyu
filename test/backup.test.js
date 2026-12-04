@@ -9,7 +9,7 @@ import {
   verifyBackupDirectory
 } from '../src/backup-recovery.js';
 import { DEFAULT_CONFIG } from '../src/config.js';
-import { ensureDir } from '../src/utils.js';
+import { copyFileWithHash, ensureDir, mapWithConcurrency } from '../src/utils.js';
 
 test('ledger backup captures a consistent cut, verifies and protects dispatch', async () => {
   const { harness, backup, destinationRoot, cleanup } = await setupBackup();
@@ -346,6 +346,44 @@ test('ensureDir handles WinFsp/SSHFS EPERM on existing directories and fails clo
       (error) => error.code === 'ENOENT'
     );
     assert.equal(statCalled, false);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('mapWithConcurrency preserves order and stops dispatching after first error; copyFileWithHash enforces maxBytes', async () => {
+  const { destinationRoot, cleanup } = await setupBackup();
+  try {
+    const out = await mapWithConcurrency([3, 1, 2, 0], 2, async (value) => {
+      await new Promise((resolve) => setTimeout(resolve, value * 10));
+      return value * 10;
+    });
+    assert.deepEqual(out, [30, 10, 20, 0]);
+
+    const started = [];
+    await assert.rejects(
+      () =>
+        mapWithConcurrency([0, 1, 2, 3, 4], 2, async (item) => {
+          started.push(item);
+          if (item === 1) throw new Error('boom-1');
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          return item;
+        }),
+      /boom-1/
+    );
+    assert.equal(started.includes(4), false);
+
+    const src = path.join(destinationRoot, 'src.txt');
+    const dstOk = path.join(destinationRoot, 'dst-ok.txt');
+    const dstBig = path.join(destinationRoot, 'dst-big.txt');
+    await fs.writeFile(src, 'hello world', 'utf8');
+    const copied = await copyFileWithHash(src, dstOk, { skipEnsureDir: true });
+    assert.equal(copied.sizeBytes, 11);
+    assert.equal(await fs.readFile(dstOk, 'utf8'), 'hello world');
+    await assert.rejects(
+      () => copyFileWithHash(src, dstBig, { maxBytes: 4, skipEnsureDir: true }),
+      (error) => error.code === 'ARTIFACT_INVALID'
+    );
   } finally {
     await cleanup();
   }

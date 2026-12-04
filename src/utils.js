@@ -438,45 +438,105 @@ export async function writeFileDurable(file, data, options = {}) {
 }
 
 export async function copyFileWithHash(source, destination, options = {}) {
-  await ensureDir(path.dirname(destination));
+  if (!options.skipEnsureDir) {
+    await ensureDir(path.dirname(destination));
+  }
   const hash = crypto.createHash('sha256');
   let bytes = 0;
   const maxBytes = options.maxBytes ?? Number.MAX_SAFE_INTEGER;
-  await new Promise((resolve, reject) => {
-    const input = fs.createReadStream(source);
-    const output = fs.createWriteStream(destination, { flags: 'wx', mode: options.mode ?? 0o600 });
-    let settled = false;
-    const fail = (error) => {
-      if (settled) return;
-      settled = true;
-      input.destroy();
-      output.destroy();
-      reject(error);
-    };
-    input.on('error', fail);
-    output.on('error', fail);
-    input.on('data', (chunk) => {
-      hash.update(chunk);
-      bytes += chunk.length;
-      if (bytes > maxBytes) {
-        fail(new AppError('ARTIFACT_INVALID', 'file exceeds allowed size'));
+  let fd = null;
+  let closed = false;
+  const closeFd = () =>
+    new Promise((resolve) => {
+      if (closed || typeof fd !== 'number') {
+        closed = true;
+        resolve();
+        return;
       }
+      closed = true;
+      const toClose = fd;
+      fd = null;
+      fs.close(toClose, () => resolve());
     });
-    output.on('finish', () => {
-      if (settled) return;
-      settled = true;
-      resolve();
-    });
-    input.pipe(output);
-  });
-  let handle;
   try {
-    handle = await fsp.open(destination, 'r+');
-    await handle.sync();
+    await new Promise((resolve, reject) => {
+      const input = fs.createReadStream(source);
+      const output = fs.createWriteStream(destination, {
+        flags: 'wx',
+        mode: options.mode ?? 0o600,
+        autoClose: false
+      });
+      let settled = false;
+      const fail = (error) => {
+        if (settled) return;
+        settled = true;
+        if (typeof output.fd === 'number') fd = output.fd;
+        input.destroy();
+        output.destroy();
+        reject(error);
+      };
+      output.on('open', (openedFd) => {
+        fd = openedFd;
+      });
+      input.on('error', fail);
+      output.on('error', fail);
+      input.on('data', (chunk) => {
+        hash.update(chunk);
+        bytes += chunk.length;
+        if (bytes > maxBytes) {
+          fail(new AppError('ARTIFACT_INVALID', 'file exceeds allowed size'));
+        }
+      });
+      output.on('finish', () => {
+        if (settled) return;
+        settled = true;
+        if (typeof output.fd === 'number') fd = output.fd;
+        resolve();
+      });
+      input.pipe(output);
+    });
+    if (typeof fd === 'number') {
+      await new Promise((resolve, reject) => {
+        fs.fsync(fd, (error) => (error ? reject(error) : resolve()));
+      });
+    } else {
+      let handle;
+      try {
+        handle = await fsp.open(destination, 'r+');
+        await handle.sync();
+      } finally {
+        await handle?.close().catch(() => {});
+      }
+    }
   } finally {
-    await handle?.close().catch(() => {});
+    await closeFd();
   }
   return { sha256: hash.digest('hex'), sizeBytes: bytes };
+}
+
+export async function mapWithConcurrency(items, concurrency, fn) {
+  const list = Array.from(items);
+  if (list.length === 0) return [];
+  const limit = Math.max(1, Math.min(Number.isSafeInteger(concurrency) ? concurrency : 1, list.length));
+  const results = new Array(list.length);
+  let next = 0;
+  let firstError = null;
+  const workers = Array.from({ length: limit }, async () => {
+    while (firstError === null) {
+      const index = next;
+      next += 1;
+      if (index >= list.length) return;
+      try {
+        results[index] = await fn(list[index], index);
+      } catch (error) {
+        if (firstError === null) firstError = error;
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (firstError !== null) throw firstError;
+  return results;
 }
 
 export async function fileSha256(file, maxBytes = Number.MAX_SAFE_INTEGER) {
