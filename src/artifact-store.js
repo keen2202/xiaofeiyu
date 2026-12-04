@@ -39,14 +39,15 @@ const EXT_TYPES = new Map([
   ['.m4a', 'audio/mp4'],
   ['.aac', 'audio/aac'],
   ['.flac', 'audio/flac'],
-  ['.ogg', 'audio/ogg']
+  ['.ogg', 'audio/ogg'],
+  ['.pcm', 'audio/pcm']
 ]);
 
 const ROLE_EXTENSIONS = Object.freeze({
   script: ['.txt', '.md'],
   image: ['.png', '.jpg', '.jpeg', '.webp'],
   clip: ['.mp4', '.mov', '.webm'],
-  audio: ['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg'],
+  audio: ['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg', '.pcm'],
   subtitle: ['.srt', '.vtt', '.ass'],
   video: ['.mp4', '.mov', '.webm', '.flv'],
   cover: ['.png', '.jpg', '.jpeg', '.webp']

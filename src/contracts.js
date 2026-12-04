@@ -23,6 +23,8 @@ export const REQUEST_ACTIONS = Object.freeze([
   'browse.run',
   'diary.generate',
   'conversation.poll',
+  'speech.tts',
+  'speech.asr',
   'memory.add',
   'memory.revise',
   'memory.supersede',

@@ -29,6 +29,8 @@ export const KNOWN_SCOPES = Object.freeze([
   'diary.generate.own',
   'diary.generate.private',
   'conversation.run',
+  'speech.tts',
+  'speech.asr',
   'memory.read.own',
   'memory.write.own',
   'dm.send',

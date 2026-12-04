@@ -38,6 +38,8 @@ const BOOLEAN_FIELDS = [
   ['diary', 'privateBook'],
   ['im', 'enabled'],
   ['im', 'notifications', 'enabled'],
+  ['im', 'voice', 'inboundEnabled'],
+  ['im', 'voice', 'fallbackToText'],
   ['production', 'enabled'],
   ['production', 'dryRun'],
   ['production', 'requireApproval'],
@@ -47,6 +49,11 @@ const BOOLEAN_FIELDS = [
   ['publishing', 'requireApproval'],
   ['publishing', 'external', 'successJson'],
   ['agent', 'enabled'],
+  ['speech', 'enabled'],
+  ['speech', 'tts', 'enabled'],
+  ['speech', 'tts', 'filterMarkdown'],
+  ['speech', 'asr', 'enabled'],
+  ['speech', 'asr', 'transcodeWithFfmpeg'],
   ['conversation', 'enabled'],
   ['conversation', 'im', 'enabled'],
   ['conversation', 'im', 'privateOnly'],
@@ -111,10 +118,12 @@ const NESTED_KEYS = {
     'approvalTtlSec',
     'groupReplies',
     'notifications',
+    'voice',
     'onebot'
   ]),
   'im.notifications': new Set(['enabled', 'minGapMs', 'perMinute']),
-  'im.onebot': new Set(['baseUrl', 'websocketUrl', 'accessTokenEnv', 'timeoutMs', 'reconnectMs']),
+  'im.voice': new Set(['inboundEnabled', 'replyMode', 'maxReplyChars', 'fallbackToText', 'maxAudioBytes']),
+  'im.onebot': new Set(['baseUrl', 'websocketUrl', 'accessTokenEnv', 'timeoutMs', 'reconnectMs', 'mediaDirs']),
   artifacts: new Set(['directory', 'maxImportBytes']),
   production: new Set([
     'enabled',
@@ -140,6 +149,28 @@ const NESTED_KEYS = {
   ]),
   'publishing.external': new Set(['command', 'args', 'timeoutMs', 'successJson']),
   agent: new Set(['enabled', 'baseUrl', 'apiKeyEnv', 'model', 'timeoutMs', 'persona']),
+  speech: new Set(['enabled', 'baseUrl', 'apiKeyEnv', 'timeoutMs', 'tts', 'asr']),
+  'speech.tts': new Set([
+    'enabled',
+    'voiceId',
+    'format',
+    'filterMarkdown',
+    'maxBilledChars',
+    'maxPerHour',
+    'maxPerDay',
+    'priceMinorPer10kChars',
+    'currency'
+  ]),
+  'speech.asr': new Set([
+    'enabled',
+    'maxBytes',
+    'maxDurationSec',
+    'maxPerHour',
+    'maxPerDay',
+    'transcodeWithFfmpeg',
+    'ffmpegPath',
+    'transcodeTimeoutMs'
+  ]),
   conversation: new Set(['enabled', 'maxReplyChars', 'maxTokens', 'maxContextTurns', 'contextTtlSec', 'im', 'bilibili']),
   'conversation.im': new Set([
     'enabled',
@@ -418,6 +449,11 @@ export function validateConfig(input) {
   requireInteger(input.im.notifications.minGapMs, 'im.notifications.minGapMs', 1000, 86400000);
   requireInteger(input.im.notifications.perMinute, 'im.notifications.perMinute', 0, 60, { allowZero: true });
 
+  const imVoice = input.im.voice;
+  requireEnum(imVoice.replyMode, 'im.voice.replyMode', ['text', 'mirror', 'always']);
+  requireInteger(imVoice.maxReplyChars, 'im.voice.maxReplyChars', 20, 2000);
+  requireInteger(imVoice.maxAudioBytes, 'im.voice.maxAudioBytes', 1, 8 * 1024 * 1024);
+
   // Optional local QQ bridge over OneBot v11 (user-supplied implementation; no
   // QQ SDK is bundled by this plugin). Endpoint/token do not enable anything by
   // themselves: im.enabled, local bindings and human approval rules still apply.
@@ -431,6 +467,12 @@ export function validateConfig(input) {
   }
   requireInteger(onebot.timeoutMs, 'im.onebot.timeoutMs', 1000, 60000);
   requireInteger(onebot.reconnectMs, 'im.onebot.reconnectMs', 1000, 600000);
+  requireArray(
+    onebot.mediaDirs,
+    'im.onebot.mediaDirs',
+    (value) => typeof value === 'string' && path.isAbsolute(value),
+    'absolute paths'
+  );
   if (input.im.transport === 'onebot-v11' && input.im.enabled === true) {
     if (onebot.baseUrl === '') {
       throw new AppError('CONFIG_INVALID', 'im.onebot.baseUrl is required when im.transport is onebot-v11', {
@@ -503,6 +545,37 @@ export function validateConfig(input) {
   requireString(input.agent.apiKeyEnv, 'agent.apiKeyEnv', { max: 200 });
   requireString(input.agent.model, 'agent.model', { max: 200 });
   requireInteger(input.agent.timeoutMs, 'agent.timeoutMs', 1000, 600000);
+
+  const speech = input.speech;
+  requireHttpsOrEmpty(speech.baseUrl, 'speech.baseUrl', ['https:']);
+  if (typeof speech.apiKeyEnv !== 'string' || (speech.apiKeyEnv !== '' && !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(speech.apiKeyEnv))) {
+    throw new AppError('CONFIG_INVALID', 'speech.apiKeyEnv must be empty or an environment variable name', {
+      details: { path: 'speech.apiKeyEnv' }
+    });
+  }
+  requireInteger(speech.timeoutMs, 'speech.timeoutMs', 1000, 600000);
+
+  const speechTts = speech.tts;
+  requireEnum(speechTts.voiceId, 'speech.tts.voiceId', ['stella', 'tide']);
+  requireEnum(speechTts.format, 'speech.tts.format', ['wav', 'pcm']);
+  requireInteger(speechTts.maxBilledChars, 'speech.tts.maxBilledChars', 1, 10000);
+  requireInteger(speechTts.maxPerHour, 'speech.tts.maxPerHour', 0, 1000, { allowZero: true });
+  requireInteger(speechTts.maxPerDay, 'speech.tts.maxPerDay', 0, 10000, { allowZero: true });
+  requireInteger(speechTts.priceMinorPer10kChars, 'speech.tts.priceMinorPer10kChars', 0, 1000000, { allowZero: true });
+  requireEnum(speechTts.currency, 'speech.tts.currency', ['CNY']);
+
+  const speechAsr = speech.asr;
+  requireInteger(speechAsr.maxBytes, 'speech.asr.maxBytes', 1, 8 * 1024 * 1024);
+  requireInteger(speechAsr.maxDurationSec, 'speech.asr.maxDurationSec', 1, 120);
+  requireInteger(speechAsr.maxPerHour, 'speech.asr.maxPerHour', 0, 1000, { allowZero: true });
+  requireInteger(speechAsr.maxPerDay, 'speech.asr.maxPerDay', 0, 10000, { allowZero: true });
+  requireAbsoluteOrEmpty(speechAsr.ffmpegPath, 'speech.asr.ffmpegPath');
+  requireInteger(speechAsr.transcodeTimeoutMs, 'speech.asr.transcodeTimeoutMs', 1000, 120000);
+  if (speech.enabled && speechAsr.enabled && speechAsr.transcodeWithFfmpeg && speechAsr.ffmpegPath === '') {
+    throw new AppError('CONFIG_INVALID', 'speech.asr.ffmpegPath is required when speech.asr.transcodeWithFfmpeg is true', {
+      details: { path: 'speech.asr.ffmpegPath' }
+    });
+  }
 
   requireInteger(input.conversation.maxReplyChars, 'conversation.maxReplyChars', 20, 2000);
   requireInteger(input.conversation.maxTokens, 'conversation.maxTokens', 16, 2000);

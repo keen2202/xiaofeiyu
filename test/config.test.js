@@ -58,6 +58,21 @@ test('invalid timezone, watch-history and unknown keys are rejected', () => {
     },
     (config) => {
       config.publishing.autoPublish = true;
+    },
+    (config) => {
+      config.speech.tts.voiceId = 'unknown_voice';
+    },
+    (config) => {
+      config.speech.asr.maxDurationSec = 121;
+    },
+    (config) => {
+      config.speech.enabled = true;
+      config.speech.asr.enabled = true;
+      config.speech.asr.transcodeWithFfmpeg = true;
+      config.speech.asr.ffmpegPath = '';
+    },
+    (config) => {
+      config.im.voice.replyMode = 'invalid';
     }
   ]) {
     const config = structuredClone(DEFAULT_CONFIG);

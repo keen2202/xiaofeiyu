@@ -64,12 +64,20 @@
       "minGapMs": 1500,
       "perMinute": 20
     },
+    "voice": {
+      "inboundEnabled": false,
+      "replyMode": "text",
+      "maxReplyChars": 300,
+      "fallbackToText": true,
+      "maxAudioBytes": 8388608
+    },
     "onebot": {
       "baseUrl": "",
       "websocketUrl": "",
       "accessTokenEnv": "ONEBOT_ACCESS_TOKEN",
       "timeoutMs": 10000,
-      "reconnectMs": 5000
+      "reconnectMs": 5000,
+      "mediaDirs": []
     }
   },
   "artifacts": {
@@ -119,6 +127,33 @@
     "model": "deepseek-chat",
     "timeoutMs": 60000,
     "persona": ""
+  },
+  "speech": {
+    "enabled": false,
+    "baseUrl": "",
+    "apiKeyEnv": "",
+    "timeoutMs": 60000,
+    "tts": {
+      "enabled": false,
+      "voiceId": "stella",
+      "format": "wav",
+      "filterMarkdown": true,
+      "maxBilledChars": 10000,
+      "maxPerHour": 30,
+      "maxPerDay": 200,
+      "priceMinorPer10kChars": 350,
+      "currency": "CNY"
+    },
+    "asr": {
+      "enabled": false,
+      "maxBytes": 8388608,
+      "maxDurationSec": 120,
+      "maxPerHour": 30,
+      "maxPerDay": 200,
+      "transcodeWithFfmpeg": false,
+      "ffmpegPath": "",
+      "transcodeTimeoutMs": 30000
+    }
   },
   "conversation": {
     "enabled": false,
