@@ -235,3 +235,46 @@ test('status.points distinguishes verified, failed and invalid points and post-r
     await cleanup();
   }
 });
+
+test('backup index file lock treats EPERM as contention only when lock file exists (WinFsp/SSHFS)', async () => {
+  const { harness, backup, cleanup } = await setupBackup();
+  try {
+    const policy = await backup.policyService.load();
+    const lockFile = backup._indexLockFile(policy);
+    await fs.writeFile(
+      lockFile,
+      JSON.stringify({ ownerPid: process.pid, processStartedAt: new Date().toISOString(), token: 'other', createdAt: harness.now().toISOString() })
+    );
+    const realOpen = backup._openLockFile.bind(backup);
+    let attempts = 0;
+    backup._openLockFile = async (file) => {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error('simulated WinFsp EPERM collision');
+        err.code = 'EPERM';
+        throw err;
+      }
+      if (attempts === 2) {
+        await fs.rm(lockFile, { force: true });
+      }
+      return realOpen(file);
+    };
+    const token = await backup._acquireIndexFileLock(policy);
+    assert.ok(token);
+    assert.equal(attempts, 2);
+    await backup._releaseIndexFileLock(policy, token);
+
+    // True permission failure (no existing lock file) must still fail closed immediately
+    backup._openLockFile = async () => {
+      const err = new Error('directory permission denied');
+      err.code = 'EPERM';
+      throw err;
+    };
+    await assert.rejects(
+      () => backup._acquireIndexFileLock(policy),
+      (error) => error.code === 'BACKUP_INVALID'
+    );
+  } finally {
+    await cleanup();
+  }
+});

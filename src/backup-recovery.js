@@ -430,6 +430,10 @@ export class BackupService {
     return path.join(policy.destinationRoot, '.index.lock');
   }
 
+  _openLockFile(lockFile) {
+    return fsp.open(lockFile, 'wx', 0o600);
+  }
+
   async _acquireIndexFileLock(policy) {
     await ensureDir(policy.destinationRoot);
     const lockFile = this._indexLockFile(policy);
@@ -437,7 +441,7 @@ export class BackupService {
     const deadline = Date.now() + this._indexLockTimeoutMs;
     while (Date.now() <= deadline) {
       try {
-        const handle = await fsp.open(lockFile, 'wx', 0o600);
+        const handle = await this._openLockFile(lockFile);
         try {
           await handle.writeFile(
             JSON.stringify({
@@ -454,7 +458,13 @@ export class BackupService {
         }
         return token;
       } catch (error) {
-        if (error.code !== 'EEXIST') {
+        // Windows FUSE/SSHFS (WinFsp) maps O_CREAT|O_EXCL collisions on an
+        // existing lock file to EPERM rather than EEXIST; treat EPERM/EACCES
+        // as contention only when the lock file actually exists.
+        const isContention =
+          error.code === 'EEXIST' ||
+          ((error.code === 'EPERM' || error.code === 'EACCES') && (await pathExists(lockFile)));
+        if (!isContention) {
           throw new AppError('BACKUP_INVALID', 'cannot acquire the backup index file lock', { cause: error });
         }
         const stolen = await this._tryStealIndexLock(lockFile);
