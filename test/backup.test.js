@@ -9,6 +9,7 @@ import {
   verifyBackupDirectory
 } from '../src/backup-recovery.js';
 import { DEFAULT_CONFIG } from '../src/config.js';
+import { ensureDir } from '../src/utils.js';
 
 test('ledger backup captures a consistent cut, verifies and protects dispatch', async () => {
   const { harness, backup, destinationRoot, cleanup } = await setupBackup();
@@ -274,6 +275,77 @@ test('backup index file lock treats EPERM as contention only when lock file exis
       () => backup._acquireIndexFileLock(policy),
       (error) => error.code === 'BACKUP_INVALID'
     );
+  } finally {
+    await cleanup();
+  }
+});
+
+test('ensureDir handles WinFsp/SSHFS EPERM on existing directories and fails closed otherwise', async () => {
+  const { destinationRoot, cleanup } = await setupBackup();
+  try {
+    const existingDir = path.join(destinationRoot, 'existing');
+    await fs.mkdir(existingDir, { recursive: true });
+
+    // 1. Existing directory where mkdir(recursive) throws EPERM (SFTP v3 / WinFsp)
+    const epermOnExisting = {
+      mkdir: async (target) => {
+        const err = new Error(`EPERM: operation not permitted, mkdir '${target}'`);
+        err.code = 'EPERM';
+        throw err;
+      },
+      stat: (target) => fs.stat(target)
+    };
+    await ensureDir(existingDir, epermOnExisting);
+
+    // 2. Nested creation where recursive mkdir hits EPERM on existing ancestor but direct child mkdir succeeds
+    const nestedChild = path.join(existingDir, 'child-dir');
+    const epermRecursiveFallback = {
+      mkdir: async (target, opts) => {
+        if (opts?.recursive) {
+          const err = new Error(`EPERM: operation not permitted, mkdir '${target}'`);
+          err.code = 'EPERM';
+          throw err;
+        }
+        return fs.mkdir(target);
+      },
+      stat: (target) => fs.stat(target)
+    };
+    await ensureDir(nestedChild, epermRecursiveFallback);
+    assert.equal((await fs.stat(nestedChild)).isDirectory(), true);
+
+    // 3. Regular file at target path must fail closed
+    const regularFile = path.join(existingDir, 'file.txt');
+    await fs.writeFile(regularFile, 'not a dir', 'utf8');
+    await assert.rejects(
+      () => ensureDir(regularFile, epermOnExisting),
+      (error) => error.code === 'EPERM'
+    );
+
+    // 4. Genuine permission failure on missing directory must fail closed
+    const blockedDir = path.join(existingDir, 'cannot-create');
+    await assert.rejects(
+      () => ensureDir(blockedDir, epermOnExisting),
+      (error) => error.code === 'EPERM'
+    );
+
+    // 5. Non-permission error (e.g. ENOENT when drive unmounted) must rethrow immediately
+    let statCalled = false;
+    await assert.rejects(
+      () =>
+        ensureDir(path.join(destinationRoot, 'unmounted', 'sub'), {
+          mkdir: async () => {
+            const err = new Error('ENOENT: no such file or directory');
+            err.code = 'ENOENT';
+            throw err;
+          },
+          stat: async () => {
+            statCalled = true;
+            return null;
+          }
+        }),
+      (error) => error.code === 'ENOENT'
+    );
+    assert.equal(statCalled, false);
   } finally {
     await cleanup();
   }

@@ -299,8 +299,41 @@ export function platformPathCollision(paths) {
   return null;
 }
 
-export async function ensureDir(dir) {
-  await fsp.mkdir(dir, { recursive: true });
+/**
+ * Create `dir` (and any missing parents).
+ *
+ * Some network/FUSE filesystems on Windows (notably OpenSSH SFTP v3 mounted via
+ * WinFsp + SSHFS-Win) map "directory already exists" to `EPERM`/`EACCES` instead
+ * of `EEXIST`, causing Node's `mkdir(..., { recursive: true })` to throw on
+ * already-existing directories (including drive roots like `Z:\`). When
+ * `EPERM`/`EACCES` occurs, verify via `stat` whether `dir` already exists as a
+ * directory; fail closed if it is a non-directory or still cannot be created.
+ */
+export async function ensureDir(dir, fsOps = fsp) {
+  try {
+    await fsOps.mkdir(dir, { recursive: true });
+  } catch (error) {
+    if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error;
+    const stat = await fsOps.stat(dir).catch(() => null);
+    if (stat?.isDirectory()) return;
+    if (stat) throw error;
+    const parent = path.dirname(dir);
+    if (!parent || parent === dir) throw error;
+    await ensureDir(parent, fsOps);
+    try {
+      await fsOps.mkdir(dir);
+    } catch (nestedError) {
+      if (
+        nestedError?.code === 'EEXIST' ||
+        nestedError?.code === 'EPERM' ||
+        nestedError?.code === 'EACCES'
+      ) {
+        const retryStat = await fsOps.stat(dir).catch(() => null);
+        if (retryStat?.isDirectory()) return;
+      }
+      throw nestedError;
+    }
+  }
 }
 
 export async function pathExists(target) {
