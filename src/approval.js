@@ -259,7 +259,13 @@ export class ApprovalService {
         approval.decidedAt
     );
     const usable = candidates.filter((approval) => !approvalInvalidReason(approval));
-    const approval = usable.sort((a, b) => String(b.decidedAt).localeCompare(String(a.decidedAt)))[0];
+    const approval = usable.sort((a, b) => {
+      const timeDiff = String(b.decidedAt).localeCompare(String(a.decidedAt));
+      if (timeDiff !== 0) return timeDiff;
+      const revDiff = (Number(b.taskRevision) || 0) - (Number(a.taskRevision) || 0);
+      if (revDiff !== 0) return revDiff;
+      return Number(Boolean(a.usedByOperationId)) - Number(Boolean(b.usedByOperationId));
+    })[0];
     if (!approval) {
       if (candidates.length > 0) {
         const invalid = candidates.find((entry) => approvalInvalidReason(entry));

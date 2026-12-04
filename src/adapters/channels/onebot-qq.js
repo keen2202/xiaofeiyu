@@ -1,5 +1,7 @@
+import fsp from 'node:fs/promises';
+import path from 'node:path';
 import { AppError } from '../../errors.js';
-import { nowIso } from '../../utils.js';
+import { ensureWithin, nowIso } from '../../utils.js';
 
 /**
  * Optional local QQ bridge over the OneBot v11 protocol (HTTP action API +
@@ -162,6 +164,78 @@ export class OneBotHttpClient {
   }
 }
 
+function isDisallowedAudioHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  if (
+    host === '::1' ||
+    host === '::' ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:') ||
+    host.startsWith('::ffff:')
+  ) {
+    return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+function decodeCqValue(value) {
+  return String(value ?? '')
+    .replace(/&#44;/g, ',')
+    .replace(/&#91;/g, '[')
+    .replace(/&#93;/g, ']')
+    .replace(/&amp;/g, '&');
+}
+
+export function extractAudioSegments(event) {
+  const segments = [];
+  if (Array.isArray(event?.message)) {
+    for (const segment of event.message) {
+      if (segment?.type !== 'record' || !segment.data || typeof segment.data !== 'object') continue;
+      const file = segment.data.file ? String(segment.data.file).trim() : '';
+      const url = segment.data.url ? String(segment.data.url).trim() : null;
+      const filePath = segment.data.path ? String(segment.data.path).trim() : null;
+      if (file || url || filePath) {
+        segments.push({ file, url, path: filePath });
+      }
+    }
+    return segments;
+  }
+  const source = typeof event?.message === 'string'
+    ? event.message
+    : typeof event?.raw_message === 'string'
+      ? event.raw_message
+      : '';
+  if (!source) return segments;
+  for (const match of source.matchAll(/\[CQ:record,([^\]]+)\]/g)) {
+    const params = {};
+    for (const part of match[1].split(',')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      params[part.slice(0, idx).trim()] = decodeCqValue(part.slice(idx + 1).trim());
+    }
+    const file = params.file || '';
+    const url = params.url || null;
+    const filePath = params.path || null;
+    if (file || url || filePath) {
+      segments.push({ file, url, path: filePath });
+    }
+  }
+  return segments;
+}
+
 function extractMessageText(event) {
   const strip = (text) => String(text).replace(/\[CQ:[^\]]*\]/g, '');
   if (Array.isArray(event?.message)) {
@@ -209,6 +283,7 @@ export class OneBotQqHost {
     accessToken = null,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     reconnectMs = DEFAULT_RECONNECT_MS,
+    allowedMediaDirs = [],
     now = () => new Date(),
     logger,
     fetchImpl = globalThis.fetch,
@@ -217,7 +292,11 @@ export class OneBotQqHost {
     this.http = new OneBotHttpClient({ baseUrl, accessToken, timeoutMs, fetchImpl });
     this.websocketUrl = websocketUrl ? requireWebSocketUrl(websocketUrl, 'im.onebot.websocketUrl') : null;
     this.accessToken = accessToken || null;
+    this.timeoutMs = timeoutMs;
     this.reconnectMs = reconnectMs;
+    this.allowedMediaDirs = (Array.isArray(allowedMediaDirs) ? allowedMediaDirs : [])
+      .filter((dir) => typeof dir === 'string' && path.isAbsolute(dir))
+      .map((dir) => path.resolve(dir));
     this.now = now;
     this.logger = logger;
     this.WebSocketImpl = WebSocketImpl;
@@ -231,6 +310,8 @@ export class OneBotQqHost {
     this.capabilities = {
       receive: false,
       send: false,
+      receiveAudio: false,
+      sendAudio: false,
       delivery: { query: false, idempotent: false },
       humanIdentity: 'unverified',
       status: 'unavailable',
@@ -294,6 +375,8 @@ export class OneBotQqHost {
     this.capabilities = {
       receive,
       send,
+      receiveAudio: receive,
+      sendAudio: send,
       delivery: { query: false, idempotent: false },
       humanIdentity: 'unverified',
       status: receive && send ? 'available' : 'unavailable',
@@ -414,6 +497,9 @@ export class OneBotQqHost {
     const messageId = event.message_id === undefined || event.message_id === null
       ? null
       : String(event.message_id);
+    const extractedText = extractMessageText(event);
+    const audioSegments = extractAudioSegments(event);
+    const hasAudioOnly = audioSegments.length > 0 && extractedText.trim() === '';
     return {
       adapterId: ADAPTER_ID,
       botAccountId,
@@ -421,7 +507,8 @@ export class OneBotQqHost {
       senderRef,
       eventId: messageId ? `msg:${messageId}` : null,
       occurredAt,
-      command: parseOneBotCommand(extractMessageText(event) || event.raw_message || ''),
+      command: hasAudioOnly ? '' : parseOneBotCommand(extractedText || event.raw_message || ''),
+      audio: audioSegments[0] || null,
       group: false,
       raw: {
         postType: 'message',
@@ -434,6 +521,176 @@ export class OneBotQqHost {
     };
   }
 
+  async _readAllowedLocalAudio(filePath, maxBytes) {
+    if (this.allowedMediaDirs.length === 0) {
+      throw new AppError(
+        'ARTIFACT_INVALID',
+        'onebot returned a local audio path but im.onebot.mediaDirs and security.allowedSourceDirs are empty'
+      );
+    }
+    const lstat = await fsp.lstat(filePath).catch((error) => {
+      throw new AppError('ARTIFACT_INVALID', 'onebot audio file does not exist', { cause: error });
+    });
+    if (lstat.isSymbolicLink()) throw new AppError('ARTIFACT_INVALID', 'symbolic links are not readable');
+    if (!lstat.isFile()) throw new AppError('ARTIFACT_INVALID', 'onebot audio path is not a regular file');
+    if (lstat.nlink > 1) throw new AppError('ARTIFACT_INVALID', 'hard-linked audio files are not readable');
+    const realPath = await fsp.realpath(filePath);
+    const resolvedDirs = await Promise.all(
+      this.allowedMediaDirs.map((dir) => fsp.realpath(dir).catch(() => dir))
+    );
+    if (
+      !this.allowedMediaDirs.some((dir) => ensureWithin(dir, realPath)) &&
+      !resolvedDirs.some((dir) => ensureWithin(dir, realPath))
+    ) {
+      throw new AppError('ARTIFACT_INVALID', 'onebot audio path is outside allowed media directories');
+    }
+    const stat = await fsp.stat(realPath);
+    if (stat.size <= 0 || stat.size > maxBytes) {
+      throw new AppError('INPUT_REQUIRED', `onebot audio size is outside bounds (${stat.size} bytes)`);
+    }
+    const buffer = await fsp.readFile(realPath);
+    return { buffer, filename: path.basename(realPath), mediaType: null };
+  }
+
+  _assertAllowedAudioUrl(rawUrl) {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new AppError('ARTIFACT_INVALID', 'onebot audio URL is invalid');
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw new AppError('ARTIFACT_INVALID', 'onebot audio URL must use http or https');
+    }
+    const sameOneBotOrigin = this.http?.baseUrl && parsed.origin === this.http.baseUrl.origin;
+    if (sameOneBotOrigin) return parsed;
+    if (parsed.protocol !== 'https:') {
+      throw new AppError('ARTIFACT_INVALID', 'external onebot audio URL must use https');
+    }
+    if (isDisallowedAudioHost(parsed.hostname)) {
+      throw new AppError('ARTIFACT_INVALID', 'onebot audio URL host is not allowed');
+    }
+    return parsed;
+  }
+
+  async _downloadAudioUrl(rawUrl, maxBytes) {
+    let parsed = this._assertAllowedAudioUrl(rawUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('onebot audio download timeout')), this.timeoutMs);
+    timer.unref?.();
+    let response;
+    let buffer;
+    try {
+      for (let hop = 0; hop <= 2; hop += 1) {
+        try {
+          response = await this.http.fetchImpl(parsed.toString(), {
+            method: 'GET',
+            redirect: 'manual',
+            signal: controller.signal
+          });
+        } catch (error) {
+          throw new AppError('DEPENDENCY_UNAVAILABLE', 'onebot audio download failed', {
+            cause: error,
+            retryable: true
+          });
+        }
+        const status = response?.status ?? 503;
+        if ([301, 302, 303, 307, 308].includes(status)) {
+          const location = response.headers?.get?.('location');
+          if (!location || hop === 2) {
+            throw new AppError('ARTIFACT_INVALID', 'onebot audio URL redirect is not allowed');
+          }
+          parsed = this._assertAllowedAudioUrl(new URL(location, parsed).toString());
+          continue;
+        }
+        break;
+      }
+      if (!response?.ok) {
+        throw new AppError('DEPENDENCY_UNAVAILABLE', `onebot audio download HTTP ${response?.status ?? 503}`);
+      }
+      const contentLength = Number(response.headers?.get?.('content-length'));
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        controller.abort();
+        throw new AppError('INPUT_REQUIRED', `onebot audio exceeds maxAudioBytes (${contentLength} > ${maxBytes})`);
+      }
+      if (response.body && typeof response.body[Symbol.asyncIterator] === 'function') {
+        const chunks = [];
+        let total = 0;
+        for await (const chunk of response.body) {
+          const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += piece.length;
+          if (total > maxBytes) {
+            controller.abort();
+            throw new AppError('INPUT_REQUIRED', `onebot audio exceeds maxAudioBytes (${maxBytes} bytes)`);
+          }
+          chunks.push(piece);
+        }
+        buffer = Buffer.concat(chunks, total);
+      } else {
+        buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length > maxBytes) {
+          throw new AppError('INPUT_REQUIRED', `onebot audio exceeds maxAudioBytes (${buffer.length} > ${maxBytes})`);
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    if (buffer.length === 0) throw new AppError('ARTIFACT_INVALID', 'onebot audio download returned empty body');
+    const filename = path.posix.basename(parsed.pathname || '') || 'voice.wav';
+    return { buffer, filename, mediaType: response.headers?.get?.('content-type') || null };
+  }
+
+  /**
+   * Fetch inbound voice audio bytes on demand (invoked only AFTER ImBridge
+   * passes binding, scope, dedupe, and rate-limit pre-gates).
+   */
+  async fetchAudio(audioRef, { maxBytes = 8 * 1024 * 1024 } = {}) {
+    if (!this.started) throw new AppError('DEPENDENCY_UNAVAILABLE', 'onebot host has not started');
+    if (!audioRef || typeof audioRef !== 'object') {
+      throw new AppError('INPUT_REQUIRED', 'audio reference is required');
+    }
+    let recordData = null;
+    if (audioRef.file) {
+      try {
+        recordData = await this.http.call('get_record', { file: audioRef.file, out_format: 'wav' });
+      } catch (error) {
+        if (error?.notSent) {
+          try {
+            recordData = await this.http.call('get_record', { file: audioRef.file });
+          } catch {
+            recordData = null;
+          }
+        } else {
+          throw new AppError('DEPENDENCY_UNAVAILABLE', 'onebot get_record failed', { cause: error });
+        }
+      }
+    }
+    if (typeof recordData?.base64 === 'string' && recordData.base64.trim() !== '') {
+      const b64 = recordData.base64.trim();
+      if (Math.ceil((b64.length * 3) / 4) > maxBytes + 64) {
+        throw new AppError('INPUT_REQUIRED', 'onebot audio base64 exceeds maxAudioBytes');
+      }
+      const buffer = Buffer.from(b64, 'base64');
+      if (buffer.length === 0 || buffer.length > maxBytes) {
+        throw new AppError('INPUT_REQUIRED', `onebot audio base64 size is outside bounds (${buffer.length} bytes)`);
+      }
+      return {
+        buffer,
+        filename: recordData.file ? path.basename(String(recordData.file)) : 'voice.wav',
+        mediaType: null
+      };
+    }
+    const localCandidate = recordData?.file || recordData?.path || audioRef.path || null;
+    if (typeof localCandidate === 'string' && path.isAbsolute(localCandidate)) {
+      return this._readAllowedLocalAudio(localCandidate, maxBytes);
+    }
+    const urlCandidate = recordData?.url || audioRef.url || null;
+    if (typeof urlCandidate === 'string' && /^https?:\/\//i.test(urlCandidate)) {
+      return this._downloadAudioUrl(urlCandidate, maxBytes);
+    }
+    throw new AppError('DEPENDENCY_UNAVAILABLE', 'onebot get_record returned no readable audio bytes');
+  }
+
   async send(payload = {}) {
     if (!this.started) throw new AppError('DEPENDENCY_UNAVAILABLE', 'onebot host has not started');
     if (!this.capabilities.send) throw new AppError('DEPENDENCY_UNAVAILABLE', 'onebot host cannot send');
@@ -444,13 +701,17 @@ export class OneBotQqHost {
         details: { reason: 'conversation_not_private' }
       });
     }
+    const hasAudio = Boolean(payload.audio && typeof payload.audio.base64 === 'string' && payload.audio.base64 !== '');
     const text = String(payload.text ?? '');
-    if (text === '') throw new AppError('INPUT_REQUIRED', 'notification text is empty');
+    if (!hasAudio && text === '') throw new AppError('INPUT_REQUIRED', 'notification text is empty');
+    const messagePayload = hasAudio
+      ? [{ type: 'record', data: { file: `base64://${payload.audio.base64}` } }]
+      : text;
     let data;
     try {
       data = await this.http.call('send_private_msg', {
         user_id: Number(match[1]),
-        message: text
+        message: messagePayload
       });
     } catch (error) {
       if (error?.notSent === true) {
@@ -520,12 +781,17 @@ export function createOneBotQqHost({
     ? onebot.accessTokenEnv
     : 'ONEBOT_ACCESS_TOKEN';
   const accessToken = env?.[accessTokenEnv] ? String(env[accessTokenEnv]) : null;
+  const allowedMediaDirs = [
+    ...(Array.isArray(onebot.mediaDirs) ? onebot.mediaDirs : []),
+    ...(Array.isArray(config?.security?.allowedSourceDirs) ? config.security.allowedSourceDirs : [])
+  ];
   return new OneBotQqHost({
     baseUrl: onebot.baseUrl,
     websocketUrl: onebot.websocketUrl || '',
     accessToken,
     timeoutMs: onebot.timeoutMs,
     reconnectMs: onebot.reconnectMs,
+    allowedMediaDirs,
     now,
     logger,
     fetchImpl,

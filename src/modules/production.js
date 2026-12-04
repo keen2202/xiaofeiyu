@@ -1,7 +1,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from '../errors.js';
-import { assertWritablePhase, computeInputHash, effectiveDryRun } from '../contracts.js';
+import { assertWritablePhase, computeInputHash, effectiveDryRun, makeReceipt } from '../contracts.js';
 import {
   deepClone,
   ensureWithin,
@@ -45,6 +45,7 @@ export class ProductionModule {
     audioProbe = probeAudioDuration,
     runTool = defaultRunTool,
     paidProvider = null,
+    paidVoiceProvider = null,
     now = () => new Date(),
     hooks = {},
     logger
@@ -64,6 +65,7 @@ export class ProductionModule {
     this.audioProbe = audioProbe;
     this.runTool = runTool;
     this.paidProvider = paidProvider;
+    this.paidVoiceProvider = paidVoiceProvider;
     this.now = now;
     this.hooks = hooks;
     this.logger = logger;
@@ -109,7 +111,7 @@ export class ProductionModule {
     if (currency !== config.production.limits.currency) {
       throw new AppError('BUDGET_EXCEEDED', 'currency conversion is not supported');
     }
-    if (maxPaidCostMinor > 0 && !this.paidProvider) {
+    if (maxPaidCostMinor > 0 && !this.paidProvider && !this.paidVoiceProvider) {
       throw new AppError('CAPABILITY_UNSUPPORTED', 'paid production provider is not configured');
     }
     return {
@@ -184,30 +186,66 @@ export class ProductionModule {
     const resolved = await this._resolveInputs(input.inputs, principal, profile);
     const limits = this._limits(input.limits, output);
     if (input.providerRefs && Object.keys(input.providerRefs).length > 0) {
-      if (!this.paidProvider) throw new AppError('CAPABILITY_UNSUPPORTED', 'paid providers are not configured');
-      if (limits.maxPaidCostMinor === 0) throw new AppError('BUDGET_EXCEEDED', 'paid provider requires a positive cost ceiling');
-      const unknownProviders = Object.keys(input.providerRefs).filter((key) => key !== 'text');
+      const unknownProviders = Object.keys(input.providerRefs).filter((key) => !['text', 'voice'].includes(key));
       if (unknownProviders.length > 0) {
         throw new AppError('CAPABILITY_UNSUPPORTED', 'unsupported paid provider refs', {
           details: { refs: unknownProviders }
         });
       }
-      const textRef = input.providerRefs.text;
-      if (
-        !textRef ||
-        typeof textRef.providerId !== 'string' ||
-        typeof textRef.budgetId !== 'string'
-      ) {
-        throw new AppError('INPUT_REQUIRED', 'providerRefs.text requires providerId and budgetId');
+      if (input.providerRefs.text) {
+        if (!this.paidProvider) throw new AppError('CAPABILITY_UNSUPPORTED', 'paid text provider is not configured');
+        if (limits.maxPaidCostMinor === 0) throw new AppError('BUDGET_EXCEEDED', 'paid provider requires a positive cost ceiling');
+        const textRef = input.providerRefs.text;
+        if (
+          !textRef ||
+          typeof textRef.providerId !== 'string' ||
+          textRef.providerId.trim() === '' ||
+          typeof textRef.budgetId !== 'string' ||
+          textRef.budgetId.trim() === ''
+        ) {
+          throw new AppError('INPUT_REQUIRED', 'providerRefs.text requires providerId and budgetId');
+        }
+        if (textRef.providerId !== this.paidProvider.id) {
+          throw new AppError('CAPABILITY_UNSUPPORTED', 'paid provider id does not match the configured provider');
+        }
+        if (!profile.providerRefs?.text) {
+          throw new AppError('CAPABILITY_UNSUPPORTED', 'profile does not declare providerRefs.text');
+        }
+        if (profile.providerRefs.text.providerId && profile.providerRefs.text.providerId !== textRef.providerId) {
+          throw new AppError('CAPABILITY_UNSUPPORTED', 'profile providerRefs.text does not allow this provider');
+        }
       }
-      if (textRef.providerId !== this.paidProvider.id) {
-        throw new AppError('CAPABILITY_UNSUPPORTED', 'paid provider id does not match the configured provider');
-      }
-      if (!profile.providerRefs?.text) {
-        throw new AppError('CAPABILITY_UNSUPPORTED', 'profile does not declare providerRefs.text');
-      }
-      if (profile.providerRefs.text.providerId && profile.providerRefs.text.providerId !== textRef.providerId) {
-        throw new AppError('CAPABILITY_UNSUPPORTED', 'profile providerRefs.text does not allow this provider');
+      if (input.providerRefs.voice) {
+        if (resolved.audio) {
+          throw new AppError('INPUT_REQUIRED', 'cannot combine a manual audio artifact with providerRefs.voice');
+        }
+        if (!this.paidVoiceProvider) throw new AppError('CAPABILITY_UNSUPPORTED', 'paid voice provider is not configured');
+        if (limits.maxPaidCostMinor === 0) throw new AppError('BUDGET_EXCEEDED', 'paid voice provider requires a positive cost ceiling');
+        const voiceRef = input.providerRefs.voice;
+        if (
+          !voiceRef ||
+          typeof voiceRef.providerId !== 'string' ||
+          voiceRef.providerId.trim() === '' ||
+          typeof voiceRef.budgetId !== 'string' ||
+          voiceRef.budgetId.trim() === ''
+        ) {
+          throw new AppError('INPUT_REQUIRED', 'providerRefs.voice requires providerId and budgetId');
+        }
+        if (voiceRef.voiceId !== undefined && !['stella', 'tide'].includes(voiceRef.voiceId)) {
+          throw new AppError('CONFIG_INVALID', 'providerRefs.voice.voiceId must be stella or tide');
+        }
+        if (voiceRef.filterMarkdown !== undefined && typeof voiceRef.filterMarkdown !== 'boolean') {
+          throw new AppError('CONFIG_INVALID', 'providerRefs.voice.filterMarkdown must be a boolean');
+        }
+        if (voiceRef.providerId !== this.paidVoiceProvider.id) {
+          throw new AppError('CAPABILITY_UNSUPPORTED', 'paid voice provider id does not match the configured provider');
+        }
+        if (!profile.providerRefs?.voice) {
+          throw new AppError('CAPABILITY_UNSUPPORTED', 'profile does not declare providerRefs.voice');
+        }
+        if (profile.providerRefs.voice.providerId && profile.providerRefs.voice.providerId !== voiceRef.providerId) {
+          throw new AppError('CAPABILITY_UNSUPPORTED', 'profile providerRefs.voice does not allow this provider');
+        }
       }
     }
     const inputHash = computeInputHash({
@@ -217,7 +255,8 @@ export class ProductionModule {
         profileId,
         output,
         voiceMode: profile.voiceMode,
-        limits
+        limits,
+        ...(input.providerRefs ? { providerRefs: input.providerRefs } : {})
       },
       artifacts: resolved.artifacts.map((artifact) => ({
         artifactId: artifact.artifactId,
@@ -314,6 +353,7 @@ export class ProductionModule {
         stages: PRODUCTION_STAGES,
         blockedBy,
         toolsBound: profile.bound,
+        voiceProvider: input.providerRefs?.voice?.providerId || null,
         readyForPublish: false
       };
       this.taskManager.transition(tx, task, 'running', { actor: principal.id, reason: 'dry run preflight' });
@@ -338,6 +378,7 @@ export class ProductionModule {
         stages: PRODUCTION_STAGES,
         blockedBy,
         toolsBound: profile.bound,
+        voiceProvider: input.providerRefs?.voice?.providerId || null,
         readyForPublish: false
       }
     };
@@ -577,7 +618,7 @@ export class ProductionModule {
         result = await this._stageAssets({ taskId });
         break;
       case 'voice':
-        result = await this._stageVoice({ taskId, profile });
+        result = await this._stageVoice({ taskId, profile, principal });
         break;
       case 'render':
         result = await this._stageRender({ taskId, profile, principal });
@@ -796,15 +837,236 @@ export class ProductionModule {
     return { text: generatedText || '', operationId: dispatched.operation.id };
   }
 
-  async _stageVoice({ taskId, profile }) {
+  async _runPaidVoiceProvider({ task, text, profile, principal }) {
+    if (!this.paidVoiceProvider) throw new AppError('CAPABILITY_UNSUPPORTED', 'paid voice provider is not configured');
+    const config = this._config();
+    const ref = task.input.providerRefs.voice;
+    if (ref.providerId !== this.paidVoiceProvider.id) {
+      throw new AppError('CAPABILITY_UNSUPPORTED', 'paid voice provider id mismatch');
+    }
+    const effectiveVoiceRef = {
+      ...profile.providerRefs?.voice,
+      ...ref
+    };
+    const effectiveProviderRefs = {
+      ...task.input.providerRefs,
+      voice: effectiveVoiceRef
+    };
+    let quote;
+    try {
+      quote = await this.paidVoiceProvider.quote({
+        taskId: task.id,
+        brief: task.input.brief,
+        scriptText: text,
+        providerRefs: effectiveProviderRefs
+      });
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError('DEPENDENCY_UNAVAILABLE', 'paid voice provider quote failed', { cause: error });
+    }
+    const amountMinor = quote?.amountMinor;
+    if (!Number.isSafeInteger(amountMinor) || amountMinor < 0) {
+      throw new AppError('BUDGET_EXCEEDED', 'paid voice provider must return a finite integer amountMinor');
+    }
+    if (amountMinor > task.input.limits.maxPaidCostMinor) {
+      throw new AppError('BUDGET_EXCEEDED', 'paid voice provider quote exceeds the authorized cost ceiling');
+    }
+    const currency = quote?.currency || config.production.limits.currency;
+    if (currency !== config.production.limits.currency) {
+      throw new AppError('BUDGET_EXCEEDED', 'paid voice provider currency conversion is not supported');
+    }
+
+    const snapshot = await this.store.getSnapshot();
+    const approval = task.input.approvalId ? snapshot.approvals?.[task.input.approvalId] : null;
+    const operationApprovalId = task.input.approvalId || null;
+    const sharedApprovalOperationId =
+      approval?.usedByOperationId &&
+      Array.isArray(task.operationIds) &&
+      task.operationIds.includes(approval.usedByOperationId)
+        ? approval.usedByOperationId
+        : null;
+
+    const stageEntry = task.stages.find((entry) => entry.stage === 'voice');
+    const attempt = stageEntry?.attempts || 1;
+    const businessKey = `production-provider:${task.id}:voice:${attempt}`;
+    let importedArtifact = null;
+    let synthesizedMeta = null;
+    let receipt = null;
+    const reserved = await this.effectGateway.reserveOperation({
+      namespace: 'provider',
+      action: 'provider_call',
+      receiptAction: 'provider_call',
+      recoveryAction: 'provider_call',
+      accountRef: null,
+      businessKey,
+      taskIds: [task.id],
+      inputHash: task.inputHash,
+      approvalId: operationApprovalId,
+      approvalAction: 'production.run',
+      sharedApprovalOperationId,
+      protected: true,
+      budget: {
+        provider: ref.providerId,
+        budgetId: ref.budgetId,
+        currency,
+        amountMinor,
+        capMinor: task.input.limits.maxPaidCostMinor
+      },
+      metadata: { stage: 'voice', providerRefs: effectiveProviderRefs }
+    });
+    if (reserved.deduplicated && ['confirmed', 'unknown', 'dispatching'].includes(reserved.operation.status)) {
+      if (reserved.operation.status !== 'confirmed') {
+        throw new AppError('OPERATION_UNKNOWN', 'paid voice provider result is unknown');
+      }
+      const existingArtifactId = reserved.operation.metadata?.generatedAudioArtifactId || null;
+      if (!existingArtifactId) {
+        throw new AppError('OPERATION_UNKNOWN', 'deduplicated voice operation has no recorded artifact');
+      }
+      return {
+        artifactId: existingArtifactId,
+        operationId: reserved.operation.id,
+        voiceId: effectiveVoiceRef.voiceId || null
+      };
+    }
+    const dispatched = await this.effectGateway.dispatchOperation(
+      reserved.operation.id,
+      async (operationContext) => {
+        const synthesized = await this.paidVoiceProvider.synthesize({
+          taskId: task.id,
+          brief: task.input.brief,
+          scriptText: text,
+          providerRefs: effectiveProviderRefs,
+          operationContext
+        });
+        if (!synthesized || !Buffer.isBuffer(synthesized.audio) || synthesized.audio.length === 0) {
+          throw new AppError('OPERATION_UNKNOWN', 'paid voice provider returned no audio');
+        }
+        const stageDir = resolveInside(
+          this.artifactStore.workDir,
+          path.posix.join('speech-prod', `${task.id}-${attempt}-${randomId('v')}`)
+        );
+        await fsp.mkdir(stageDir, { recursive: true });
+        try {
+          const ext = synthesized.format === 'pcm' ? 'pcm' : 'wav';
+          const stagedFile = path.join(stageDir, `voice.${ext}`);
+          await fsp.writeFile(stagedFile, synthesized.audio);
+          const ownerPrincipal = principal || (await this.store.getSnapshot()).principals?.[task.principalId];
+          importedArtifact = await this.artifactStore.importManagedOutput({
+            sourcePath: stagedFile,
+            role: 'audio',
+            principal: ownerPrincipal,
+            visibility: 'workspace'
+          });
+        } finally {
+          await fsp.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+        }
+        synthesizedMeta = {
+          voiceId: synthesized.voiceId || effectiveVoiceRef.voiceId || null,
+          billedChars: synthesized.billedChars ?? null,
+          requestId: synthesized.requestId || null
+        };
+        receipt =
+          synthesized.receipt ||
+          makeReceipt({
+            platform: 'provider',
+            accountId: ref.providerId,
+            action: 'provider_call',
+            externalId: synthesized.externalId || synthesized.requestId || `provider_${reserved.operation.id}`,
+            url: null,
+            verification: 'publisher_receipt',
+            receivedAt: nowIso(this.now)
+          });
+        return {
+          status: 'confirmed',
+          receipt
+        };
+      },
+      {
+        applyResult: async (tx, op, outcome) => {
+          if (outcome === 'confirmed' && importedArtifact?.artifactId) {
+            op.metadata = {
+              ...(op.metadata || {}),
+              generatedAudioArtifactId: importedArtifact.artifactId,
+              voiceId: synthesizedMeta?.voiceId || null,
+              billedChars: synthesizedMeta?.billedChars ?? null
+            };
+          }
+        }
+      }
+    );
+    if (dispatched.operation.status === 'unknown') {
+      throw new AppError('OPERATION_UNKNOWN', 'paid voice provider result is unknown');
+    }
+    if (dispatched.operation.status !== 'confirmed') {
+      throw new AppError(
+        dispatched.operation.error?.code || 'DEPENDENCY_UNAVAILABLE',
+        dispatched.operation.error?.message || 'paid voice provider call failed'
+      );
+    }
+    const artifactId = importedArtifact?.artifactId || dispatched.operation.metadata?.generatedAudioArtifactId;
+    if (!artifactId) {
+      throw new AppError('OPERATION_UNKNOWN', 'paid voice provider did not persist an audio artifact');
+    }
+    return {
+      artifactId,
+      operationId: dispatched.operation.id,
+      voiceId: synthesizedMeta?.voiceId || effectiveVoiceRef.voiceId || null,
+      billedChars: synthesizedMeta?.billedChars ?? null,
+      requestId: synthesizedMeta?.requestId || null
+    };
+  }
+
+  async _stageVoice({ taskId, profile, principal = null }) {
     const config = this._config();
     const state = await this.store.getSnapshot();
     const task = state.tasks[taskId];
     let durationSec = task.input.output.maxDurationSec;
     let audioDurationSec = null;
     let audioPath = null;
-    if (task.input.audioArtifactId) {
-      const resolved = await this.artifactStore.resolveManagedPath(task.input.audioArtifactId, { verify: true });
+    let effectiveAudioArtifactId = task.input.audioArtifactId || null;
+    let generatedAudioArtifactId = null;
+    let voiceProviderOperationId = null;
+    let voiceSource = task.input.audioArtifactId ? 'manual_artifact' : null;
+
+    if (!effectiveAudioArtifactId && task.input.providerRefs?.voice) {
+      const existingEntry = (task.stages || []).find((entry) => entry.stage === 'voice');
+      const existingGeneratedId = existingEntry?.checkpoint?.generatedAudioArtifactId || null;
+      const priorVoiceOps = (task.operationIds || [])
+        .map((id) => state.operations?.[id])
+        .filter((op) => op && op.metadata?.stage === 'voice' && op.inputHash === task.inputHash);
+      if (priorVoiceOps.some((op) => ['unknown', 'dispatching'].includes(op.status))) {
+        throw new AppError('OPERATION_UNKNOWN', 'prior paid voice operation is unknown; manual resolution required');
+      }
+      const priorConfirmedVoice = priorVoiceOps.find(
+        (op) => op.status === 'confirmed' && op.metadata?.generatedAudioArtifactId
+      );
+      if (existingGeneratedId && existingEntry?.checkpoint?.inputHash === task.inputHash) {
+        effectiveAudioArtifactId = existingGeneratedId;
+        generatedAudioArtifactId = existingGeneratedId;
+        voiceProviderOperationId = existingEntry.checkpoint.voiceProviderOperationId || null;
+        voiceSource = existingEntry.checkpoint.voiceSource || task.input.providerRefs.voice.providerId;
+      } else if (priorConfirmedVoice) {
+        effectiveAudioArtifactId = priorConfirmedVoice.metadata.generatedAudioArtifactId;
+        generatedAudioArtifactId = priorConfirmedVoice.metadata.generatedAudioArtifactId;
+        voiceProviderOperationId = priorConfirmedVoice.id;
+        voiceSource = task.input.providerRefs.voice.providerId;
+      } else {
+        const scriptCheckpoint = (task.stages || []).find((entry) => entry.stage === 'script')?.checkpoint;
+        let scriptText = scriptCheckpoint?.providerText || null;
+        if (!scriptText) {
+          const scriptPath = await this.artifactStore.resolveManagedPath(task.input.scriptArtifactId, { verify: true });
+          scriptText = (await fsp.readFile(scriptPath.absolute, 'utf8')).trim();
+        }
+        const generated = await this._runPaidVoiceProvider({ task, text: scriptText, profile, principal });
+        effectiveAudioArtifactId = generated.artifactId;
+        generatedAudioArtifactId = generated.artifactId;
+        voiceProviderOperationId = generated.operationId;
+        voiceSource = task.input.providerRefs.voice.providerId;
+      }
+    }
+
+    if (effectiveAudioArtifactId) {
+      const resolved = await this.artifactStore.resolveManagedPath(effectiveAudioArtifactId, { verify: true });
       audioPath = resolved.absolute;
       if (!profile.bound) {
         // Audio probing requires the trusted ffprobe; dry preflight never reaches here.
@@ -832,18 +1094,25 @@ export class ProductionModule {
         throw new AppError('INPUT_REQUIRED', 'subtitle timestamps exceed the planned video duration');
       }
     }
-    const skipped = !task.input.audioArtifactId;
+    const skipped = !effectiveAudioArtifactId;
     return {
       skipped,
       evidence: skipped
         ? { reason: 'no_audio_provided', profileVoiceMode: profile.voiceMode, allowed: true }
-        : null,
+        : {
+            voiceSource,
+            audioArtifactId: effectiveAudioArtifactId,
+            voiceProviderOperationId
+          },
       checkpoint: {
         stageId: 'voice',
         lastConfirmedSeq: 0,
         inputHash: task.inputHash,
         profileVersion: profile.version,
-        audioArtifactId: task.input.audioArtifactId,
+        audioArtifactId: effectiveAudioArtifactId,
+        generatedAudioArtifactId,
+        voiceSource,
+        voiceProviderOperationId,
         audioDurationSec,
         subtitleArtifactId: task.input.subtitleArtifactId,
         durationSec,

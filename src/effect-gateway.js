@@ -554,6 +554,7 @@ export class EffectGateway {
       inputHash: data.inputHash,
       approvalId: data.approvalId || null,
       approvalAction: data.approvalAction || null,
+      sharedApprovalOperationId: data.sharedApprovalOperationId || null,
       quota: data.quota || null,
       budget: data.budget || null,
       amountMinor: data.amountMinor || 0,
@@ -664,10 +665,23 @@ export class EffectGateway {
         throw new AppError('IDEMPOTENCY_CONFLICT', 'operationId was reused with different input');
       }
       if (data.approvalId && this.approvalService) {
+        let reuseOperationId = null;
+        if (data.sharedApprovalOperationId) {
+          const task = draft.tasks[data.taskIds?.[0]];
+          if (
+            !task ||
+            !Array.isArray(task.operationIds) ||
+            !task.operationIds.includes(data.sharedApprovalOperationId)
+          ) {
+            throw new AppError('APPROVAL_STALE', 'shared approval operation does not belong to this task');
+          }
+          reuseOperationId = data.sharedApprovalOperationId;
+        }
         this.approvalService.assertApproved(draft, {
           taskId: data.taskIds?.[0],
           action: data.approvalAction || data.action,
-          inputHash: data.inputHash
+          inputHash: data.inputHash,
+          ...(reuseOperationId ? { operationId: reuseOperationId } : {})
         });
       }
       const op = this._newOperation(tx, {
@@ -795,13 +809,30 @@ export class EffectGateway {
       if (op.protected) await this._assertProtected(tx, op);
       else assertNoMatchingHold(tx.state, op.recoveryScope || { kind: 'workspace', workspaceId: tx.workspaceId });
       if (op.approvalId && this.approvalService) {
-        const approval = this.approvalService.assertApproved(draft, {
-          taskId: op.taskIds[0],
-          action: op.approvalAction || op.action,
-          inputHash: op.inputHash,
-          operationId: op.id
-        });
-        this.approvalService.consume(tx, approval, op.id);
+        if (op.sharedApprovalOperationId) {
+          const task = draft.tasks[op.taskIds?.[0]];
+          if (
+            !task ||
+            !Array.isArray(task.operationIds) ||
+            !task.operationIds.includes(op.sharedApprovalOperationId)
+          ) {
+            throw new AppError('APPROVAL_STALE', 'shared approval operation does not belong to this task');
+          }
+          this.approvalService.assertApproved(draft, {
+            taskId: op.taskIds[0],
+            action: op.approvalAction || op.action,
+            inputHash: op.inputHash,
+            operationId: op.sharedApprovalOperationId
+          });
+        } else {
+          const approval = this.approvalService.assertApproved(draft, {
+            taskId: op.taskIds[0],
+            action: op.approvalAction || op.action,
+            inputHash: op.inputHash,
+            operationId: op.id
+          });
+          this.approvalService.consume(tx, approval, op.id);
+        }
       }
       op.status = 'dispatching';
       op.dispatchAt = nowIso(this.now);
@@ -1715,6 +1746,7 @@ export class EffectGateway {
       assertNoMatchingHold(tx.state, scope);
       this._notificationBudget(tx, binding, data);
     }
+    const media = data.media && typeof data.media === 'object' ? deepClone(data.media) : null;
     const notification = {
       id: data.notificationId || randomId('outbox'),
       notificationId: null,
@@ -1725,7 +1757,8 @@ export class EffectGateway {
       botAccountId: binding.botAccountId,
       conversationId: data.conversationId,
       summary: truncateText(data.summary, data.maxSummaryChars || 500),
-      payloadHash: data.payloadHash || jcsHash({ summary: data.summary }),
+      media,
+      payloadHash: data.payloadHash || jcsHash(media ? { summary: data.summary, media } : { summary: data.summary }),
       status: 'pending',
       revision: 1,
       createdAt: nowIso(this.now),

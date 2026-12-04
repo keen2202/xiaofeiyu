@@ -81,13 +81,19 @@ function assertProfileDeclarations(entry) {
     if (
       typeof refs !== 'object' ||
       refs === null ||
-      Object.keys(refs).some((key) => key !== 'text') ||
+      Object.keys(refs).some((key) => !['text', 'voice'].includes(key)) ||
       (refs.text !== undefined &&
         (typeof refs.text !== 'object' ||
           refs.text === null ||
-          (refs.text.providerId !== undefined && typeof refs.text.providerId !== 'string')))
+          (refs.text.providerId !== undefined && typeof refs.text.providerId !== 'string'))) ||
+      (refs.voice !== undefined &&
+        (typeof refs.voice !== 'object' ||
+          refs.voice === null ||
+          (refs.voice.providerId !== undefined && typeof refs.voice.providerId !== 'string') ||
+          (refs.voice.voiceId !== undefined && !['stella', 'tide'].includes(refs.voice.voiceId)) ||
+          (refs.voice.filterMarkdown !== undefined && typeof refs.voice.filterMarkdown !== 'boolean')))
     ) {
-      throw new AppError('CONFIG_INVALID', 'profile providerRefs may only declare an optional text provider');
+      throw new AppError('CONFIG_INVALID', 'profile providerRefs may only declare optional text/voice providers');
     }
   }
 }

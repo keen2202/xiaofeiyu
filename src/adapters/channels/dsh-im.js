@@ -1,6 +1,7 @@
+import fsp from 'node:fs/promises';
 import { AppError } from '../../errors.js';
 import { imBindingFailure } from '../../identity.js';
-import { deepClone, jcsHash, nowIso, truncateText } from '../../utils.js';
+import { deepClone, jcsHash, normalizedTextHash, nowIso, truncateText } from '../../utils.js';
 
 const RELIABLE_READ_ACTIONS = new Set(['task.get', 'task.list', 'status.get']);
 const IM_ACTION_SET = new Set([
@@ -17,15 +18,18 @@ const IM_ACTION_SET = new Set([
  * The default instance has no host and reports unavailable/BLOCKED.
  */
 export class DshImChannelAdapter {
-  constructor({ host = null, config = null, now = () => new Date(), logger } = {}) {
+  constructor({ host = null, config = null, artifactStore = null, now = () => new Date(), logger } = {}) {
     this.host = host;
     this.config = config;
+    this.artifactStore = artifactStore;
     this.now = now;
     this.logger = logger;
     this.started = false;
     this.capabilities = {
       receive: false,
       send: false,
+      receiveAudio: false,
+      sendAudio: false,
       delivery: { query: false, idempotent: false },
       humanIdentity: false,
       verified: false,
@@ -40,6 +44,8 @@ export class DshImChannelAdapter {
       this.capabilities = {
         receive: false,
         send: false,
+        receiveAudio: false,
+        sendAudio: false,
         delivery: { query: false, idempotent: false },
         humanIdentity: false,
         verified: false,
@@ -72,6 +78,8 @@ export class DshImChannelAdapter {
     }
     const receive = declared?.receive === true;
     const send = declared?.send === true;
+    const receiveAudio = declared?.receiveAudio === true;
+    const sendAudio = declared?.sendAudio === true;
     const humanIdentity = declared?.humanIdentity === 'verified';
     const delivery = {
       query: declared?.delivery?.query === true,
@@ -81,6 +89,8 @@ export class DshImChannelAdapter {
     this.capabilities = {
       receive,
       send,
+      receiveAudio,
+      sendAudio,
       delivery,
       humanIdentity,
       verified: true,
@@ -121,23 +131,66 @@ export class DshImChannelAdapter {
       eventId: raw.eventId || raw.id,
       occurredAt: raw.occurredAt || raw.timestamp,
       command: raw.command ?? raw.text ?? null,
+      audio: raw.audio || null,
       group: raw.group === true || raw.conversation?.type === 'group',
       raw
     };
   }
 
+  async fetchAudio(audioRef, options = {}) {
+    if (!this.started) throw new AppError('DEPENDENCY_UNAVAILABLE', 'dsh-im adapter has not started');
+    if (!this.capabilities.receiveAudio || typeof this.host?.fetchAudio !== 'function') {
+      throw new AppError('CAPABILITY_UNSUPPORTED', 'host does not support inbound audio retrieval');
+    }
+    return this.host.fetchAudio(audioRef, options);
+  }
+
   async send(context, notification) {
     if (!this.started) throw new AppError('DEPENDENCY_UNAVAILABLE', 'dsh-im adapter has not started');
     if (!this.capabilities.send) throw new AppError('DEPENDENCY_UNAVAILABLE', 'host cannot send messages');
+    const sendPayload = {
+      notificationId: context.notificationId,
+      bindingId: context.bindingId,
+      conversationId: context.conversationId,
+      text: notification.summary,
+      idempotent: this.capabilities.delivery.idempotent === true
+    };
+    if (
+      notification.media?.kind === 'audio' &&
+      notification.media.artifactId &&
+      this.capabilities.sendAudio &&
+      this.artifactStore
+    ) {
+      try {
+        const resolved = await this.artifactStore.resolveManagedPath(notification.media.artifactId, { verify: true });
+        const maxAudioBytes = this.config?.im?.voice?.maxAudioBytes || 8 * 1024 * 1024;
+        const stat = await fsp.stat(resolved.absolute);
+        if (stat.size <= 0 || stat.size > maxAudioBytes) {
+          return {
+            status: 'not_sent',
+            error: { code: 'INPUT_REQUIRED', message: 'outbound voice artifact exceeds maxAudioBytes' }
+          };
+        }
+        const buf = await fsp.readFile(resolved.absolute);
+        sendPayload.audio = {
+          base64: buf.toString('base64'),
+          mediaType: notification.media.mediaType || 'audio/wav',
+          sizeBytes: buf.length,
+          artifactId: notification.media.artifactId
+        };
+      } catch (error) {
+        return {
+          status: 'not_sent',
+          error: {
+            code: error?.code || 'ARTIFACT_INVALID',
+            message: error?.message || 'outbound voice artifact could not be read'
+          }
+        };
+      }
+    }
     let response;
     try {
-      response = await this.host.send({
-        notificationId: context.notificationId,
-        bindingId: context.bindingId,
-        conversationId: context.conversationId,
-        text: notification.summary,
-        idempotent: this.capabilities.delivery.idempotent === true
-      });
+      response = await this.host.send(sendPayload);
     } catch (error) {
       if (error?.notSent === true) {
         return { status: 'not_sent', error: { code: 'DEPENDENCY_UNAVAILABLE', message: error.message } };
@@ -186,6 +239,8 @@ export class ImBridge {
     configService,
     channel,
     conversation = null,
+    speech = null,
+    getSpeech = null,
     now = () => new Date(),
     logger
   } = {}) {
@@ -196,6 +251,8 @@ export class ImBridge {
     this.configService = configService;
     this.channel = channel;
     this.conversation = conversation;
+    this.speech = speech;
+    this.getSpeech = getSpeech;
     this.now = now;
     this.logger = logger;
     this.started = false;
@@ -299,11 +356,30 @@ export class ImBridge {
     return config;
   }
 
+  _resolveSpeech() {
+    return typeof this.getSpeech === 'function' ? this.getSpeech() : this.speech;
+  }
+
   _command(event, config) {
     const command = event.command;
+    if (
+      event.audio &&
+      (command === null || command === undefined || (typeof command === 'string' && command.trim() === ''))
+    ) {
+      return {
+        structured: false,
+        voice: true,
+        action: null,
+        candidate: '',
+        audio: event.audio,
+        input: {},
+        mode: 'dry'
+      };
+    }
     if (typeof command === 'string') {
       return {
         structured: false,
+        voice: false,
         action: null,
         candidate: truncateText(command, 500),
         input: {},
@@ -321,7 +397,7 @@ export class ImBridge {
     if (['production.create', 'comment.draft'].includes(command.action) && mode === 'go') {
       throw new AppError('FORBIDDEN', 'IM can only create drafts/dry-run production');
     }
-    return { structured: true, action: command.action, input: command.input || {}, mode };
+    return { structured: true, voice: false, action: command.action, input: command.input || {}, mode };
   }
 
   async ingest(event, trustedContext) {
@@ -329,8 +405,8 @@ export class ImBridge {
     const command = this._command(event, config);
     const dedupeKey = `im:${event.adapterId}:${event.botAccountId}:${event.conversationId}:${event.eventId || 'no-event-id'}`;
     const commandHash = jcsHash({
-      action: command.action || 'natural_language',
-      ...(command.structured ? {} : { text: command.candidate }),
+      action: command.action || (command.voice ? 'voice_chat' : 'natural_language'),
+      ...(command.structured ? {} : command.voice ? { audio: command.audio } : { text: command.candidate }),
       input: command.input,
       mode: command.mode
     });
@@ -355,6 +431,24 @@ export class ImBridge {
       throw new AppError('FORBIDDEN', 'events without a reliable eventId are limited to read-only commands');
     }
     if (!command.structured) {
+      if (command.voice) {
+        const speech = this._resolveSpeech();
+        const voiceReady = Boolean(
+          config.im?.voice?.inboundEnabled &&
+          config.speech?.enabled &&
+          config.speech?.asr?.enabled &&
+          speech
+        );
+        if (!voiceReady) {
+          return {
+            accepted: false,
+            candidate: true,
+            taskId: null,
+            skipped: true,
+            reason: 'voice_inbound_disabled'
+          };
+        }
+      }
       const chatEnabled = Boolean(
         config.conversation?.enabled &&
         config.conversation?.im?.enabled &&
@@ -578,8 +672,49 @@ export class ImBridge {
       });
 
       let reply;
+      let asrMeta = null;
       try {
-        reply = await this.conversation.handleImMessage({ event, binding, principal, locked: true });
+        let effectiveEvent = event;
+        const speech = this._resolveSpeech();
+        if (command.voice) {
+          if (!speech || !this.channel?.fetchAudio) {
+            throw new AppError('DEPENDENCY_UNAVAILABLE', 'voice inbound pipeline is unavailable');
+          }
+          const fetched = await this.channel.fetchAudio(command.audio, {
+            maxBytes: config.im?.voice?.maxAudioBytes || 8 * 1024 * 1024
+          });
+          const transcribed = await speech.transcribeBuffer({
+            buffer: fetched.buffer,
+            filename: fetched.filename || 'voice.wav',
+            principal,
+            source: 'im'
+          });
+          asrMeta = {
+            durationMs: transcribed.durationMs,
+            textHash: normalizedTextHash(transcribed.text),
+            textLength: transcribed.text.length,
+            requestId: transcribed.requestId
+          };
+          await this.store.transaction(async (draft, tx) => {
+            tx.appendEvent({
+              type: 'im.chat.voice_transcribed',
+              actor: principal.id,
+              payload: {
+                adapterId: event.adapterId,
+                conversationId: event.conversationId,
+                audioDurationMs: asrMeta.durationMs,
+                textHash: asrMeta.textHash,
+                textLength: asrMeta.textLength,
+                asrRequestId: asrMeta.requestId
+              }
+            });
+          });
+          // Voice transcripts strictly enter natural-language chat; never parsed
+          // as structured commands or approvals.
+          effectiveEvent = { ...event, command: transcribed.text };
+        }
+
+        reply = await this.conversation.handleImMessage({ event: effectiveEvent, binding, principal, locked: true });
         if (reply.skipped || !reply.text) {
           const skippedResult = {
             accepted: false,
@@ -596,6 +731,39 @@ export class ImBridge {
             record.updatedAt = nowIso(this.now);
           });
           return { ...skippedResult, deduplicated: false, principalId: principal.id };
+        }
+
+        const replyMode = config.im?.voice?.replyMode || 'text';
+        const wantVoice = replyMode === 'always' || (replyMode === 'mirror' && command.voice === true);
+        let replyMedia = null;
+        let voiceFallbackReason = null;
+        if (
+          wantVoice &&
+          config.speech?.enabled &&
+          config.speech?.tts?.enabled &&
+          this.channel?.capabilities?.sendAudio &&
+          speech
+        ) {
+          try {
+            const synthesized = await speech.synthesizeForIm({ text: reply.text, principal });
+            if (synthesized?.artifact?.artifactId) {
+              replyMedia = {
+                kind: 'audio',
+                artifactId: synthesized.artifact.artifactId,
+                sha256: synthesized.artifact.sha256,
+                mediaType: synthesized.artifact.mediaType || 'audio/wav',
+                sizeBytes: synthesized.artifact.sizeBytes
+              };
+            }
+          } catch (ttsError) {
+            if (config.im?.voice?.fallbackToText === false) {
+              throw ttsError;
+            }
+            voiceFallbackReason = ttsError?.code || 'DEPENDENCY_UNAVAILABLE';
+            this.logger?.warn?.('IM voice reply synthesis failed; falling back to text', {
+              code: voiceFallbackReason
+            });
+          }
         }
 
         const committed = await this.store.transaction(async (draft, tx) => {
@@ -618,6 +786,7 @@ export class ImBridge {
             bindingId: binding.bindingId,
             conversationId: event.conversationId,
             summary: reply.text,
+            media: replyMedia,
             maxSummaryChars: config.conversation.maxReplyChars,
             actor: principal.id,
             deferred: true
@@ -629,13 +798,28 @@ export class ImBridge {
             status: 'replied',
             executionMode: 'go',
             notificationId: notification.id,
-            replyHash: jcsHash(reply.text)
+            replyHash: jcsHash(reply.text),
+            replyMediaKind: replyMedia ? 'audio' : 'text',
+            ...(replyMedia ? { audioArtifactId: replyMedia.artifactId } : {}),
+            ...(voiceFallbackReason ? { voiceFallbackReason } : {})
           };
           const record = draft.inboxKeys[dedupeKey];
           if (record) {
             record.status = 'accepted';
             record.result = resultPayload;
             record.updatedAt = nowIso(this.now);
+          }
+          if (voiceFallbackReason) {
+            tx.appendEvent({
+              type: 'im.chat.voice_fallback',
+              actor: principal.id,
+              payload: {
+                adapterId: event.adapterId,
+                conversationId: event.conversationId,
+                notificationId: notification.id,
+                reason: voiceFallbackReason
+              }
+            });
           }
           tx.appendEvent({
             type: 'im.chat.replied',
@@ -646,6 +830,8 @@ export class ImBridge {
               notificationId: notification.id,
               replyHash: resultPayload.replyHash,
               replyChars: reply.text.length,
+              replyMediaKind: resultPayload.replyMediaKind,
+              audioArtifactId: replyMedia?.artifactId || null,
               usage: reply.usage || null,
               memoryHintIds: reply.memoryHintIds || []
             }
