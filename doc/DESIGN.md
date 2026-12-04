@@ -1,13 +1,14 @@
 # dsh-bili-unified 设计方案
 
-- 状态：**方向已确认；0.2.1-draft 已在本工作区实现；2026-11-21 当前树回归 471 项、468 通过、0 失败、3 项环境跳过；GATE-0/GATE-MEM 正式签署与真实环境验收另行记录，现状见 TASKS §0**
+- 状态：**方向已确认；0.2.1-draft 已在本工作区实现；2026-12-04 当前树回归 485 项、482 通过、0 失败、3 项环境跳过；GATE-0/GATE-MEM 正式签署与真实环境验收另行记录，现状见 TASKS §0**
 - 版本：0.2.1-draft
-- 日期：2026-11-06（最近修订：2026-11-21）
+- 日期：2026-11-06（最近修订：2026-12-04）
 - 修订记录：2026-11-05 按 `report/REVIEW_REPORT.md` 同步安全闸门、迁移/恢复协议与术语；2026-11-06 补齐prepare素材导入冻结；2026-11-09 本工作区按 0.2.1-draft 完成实现与 P1/P2 修复（离线测试 369 项、367 通过、0 失败、2 skip），详见 `report/IMPLEMENTATION_AUDIT_2026-11-09_POSTFIX.md`、`report/P1_P2_FIX_REPORT_2026-11-09.md`；2026-11-09 另在本地真实 DSH 0.2.2-rc.1 上完成宿主挂载探测（临时 profile，入口 0 警告、HTTP 路由 200/401/404、工具与生命周期接线），见 `report/DSH_HOST_PROBE_2026-11-09.md`；同日按用户"IM 接入使用 QQ"方向实现可选的 OneBot v11 本地宿主编配（用户提供桥接端点、不捆绑 QQ SDK），真实 QQ 收发仍待端点后验证，见 `report/QQ_ONEBOT_INTEGRATION_2026-11-09.md`；2026-11-10/11 已完成真实 QQ 收发、真实 DSH 桌面挂载、单条真实 DM 与 IM 拒绝回信验证（有限证据），同日机器人 QQ 遭腾讯风控下线；2026-11-11 完成 F01–F10 审计整改及 Linux 双版本回归、真实媒体、双向跨 OS 合成迁移、跨机 full 只读恢复，见 `report/PRIORITY_FIXES_2026-11-11.md`。
 - 2026-11-12 同步：命令入口当前授权、IM 待重验绑定、通知抑制及仅 IM 迁移重验已整改；证据见 `report/AUTHORITY_FOLLOWUP_2026-11-12.md`，保留此前各轮验收的版本范围。
 - 2026-11-21 同步：自主对话（`src/modules/conversation.js`）与三层版本化记忆（`src/memory.js`）已完成默认关闭的离线实现与安全/一致性加固（见 SPEC §28 与 TASKS §0/§10.7）；当前树 Windows 语法检查 119 文件通过，全量测试 471 项 / 468 通过 / 0 失败 / 3 skip；正式 GATE-MEM 签署与真实外发启用门槛保持不变。
+- 2026-12-04 同步：DeepSeek 官方语音能力（`src/speech.js`、`src/modules/speech.js`）、QQ/OneBot IM 语音收发（`im.voice.*`）与视频生产付费配音 Provider（`providerRefs.voice` / `deepseek-tts`）已完成默认关闭的离线实现与安全/一致性审计加固（见 SPEC §29 与 TASKS §0/§10.8）；当前树 Windows 语法检查 126 文件通过，全量测试 485 项 / 482 通过 / 0 失败 / 3 skip；真实 DeepSeek API 联网验收（`scripts/acceptance/deepseek-speech.mjs --go`）未自动执行，不替代原有交付与审核门禁。
 - 项目目录：`D:/Workespace/xiaofeiyu`
-- 对应技术规范：`SPEC.md`（灾备契约见 §27，自主对话与分层记忆见 §28，验收统一见 §19）
+- 对应技术规范：`SPEC.md`（灾备契约见 §27，自主对话与分层记忆见 §28，DeepSeek 语音能力见 §29，验收统一见 §19）
 - 对应实施拆解：`TASKS.md`（0.2.1-draft；账本 v3、FR-DR-001～010 与 T20～T22 已映射；§9 记忆模块已完成默认关闭的离线实现，正式签署与生产启用仍待 GATE-MEM）
 
 > **现行状态（2026-11-11）**：以 TASKS §0 和 report/PRIORITY_FIXES_2026-11-11.md 为唯一当前交付状态。已有真实 DSH 挂载、IM 拒绝回信、单条 DM 业务成功的有限历史证据；同盘 DM 保护不符合独立故障域要求。本轮已完成 Linux 真实媒体、双向跨 OS 数据迁移和一次跨机 full 只读恢复；物理独立性、持续 RPO/RTO 与其他平台写验收仍待核验。以下带日期的结论仅代表当时快照。
@@ -363,6 +364,7 @@ DSH Host / HTTP / CLI                  可选 dsh-im（可信宿主事件）
 | `browse / comments / direct-messages` | 浏览事实、评论草稿/审批/auto、白名单 DM | 收件箱监听、独立绕过闸门 |
 | `conversation` | 可选 IM 私聊实时对话（内存滑动窗口+outbox 立即投递）与 B 站受限 DM/评论轮询（零 token 预筛＋`[SKIP]`＋`max_tokens`） | 持久化原始对话全文、绕过审批/额度/互关/保护点门禁 |
 | `memory` | `fact`/`preference`/`experience` 三层版本化记忆、冲突 `disputed`、TTL、跨备份撤销持久化与 `revoked_unknown` 隔离 | 从未经验证记忆自动推翻账本事实或跨 scope 泄露私密条目 |
+| `speech` | 可选 DeepSeek 官方 TTS/ASR 客户端与模块（动态加载）、纯 JS 音频头校验、显式绝对路径 `ffmpeg` 可选转码、IM 语音收发与生产付费配音 Provider | 启动时探测 `ffmpeg`、在账本/日志中落盘原始 ASR 转写文本、绕过配额/审批/预算/恢复冻结 |
 | `diary` | 按 scope 从归档事实重建快照、版本化提交 | 模型改写历史结果 |
 | `production / publisher` | 独立生产流水线；独立发布任务及 Provider | Bundle 冒充视频、生产成功自动批准发布 |
 | `migration` | 停机封存、交接票据、暂停导入、核验激活 | 旧插件导入、在线接管、防止人为双启 |
@@ -621,6 +623,7 @@ reserved → dispatching → confirmed
 
 - 灾备新增验收见SPEC §19.5：损坏/丢失账本、备份过期/同盘、捕获并发、缺媒体、保留/共享对象、恢复点后外发、未知费用、epoch分支、旧权限失效、旧写者不能隔离、证据冲突与授权断电。记录实际恢复时间及未解冻scope，不能把备份文件存在当恢复成功。
 - 自主对话与分层记忆补充：2026-11-20～21 已完成实时自主对话（QQ/OneBot `im.chat` 私聊实时回复＋B 站受限 DM/评论必要性预筛与 `[SKIP]`）及 TASKS §9 三层版本化记忆（`MemoryService`、跨备份撤销边车与恢复隔离）的离线实现、安全审计加固与回归验证；默认全部关闭（`enabled: false`），正式 GATE-MEM 审核签署与生产外发仍受原有门禁、审批、白名单、互关、备份保护与运行开关约束。
+- DeepSeek 语音能力补充：2026-12-02～04 已完成默认关闭的 DeepSeek TTS/ASR 模块（`src/speech.js`、`src/modules/speech.js`，导出 `./speech`）、IM 语音收发（`im.voice.*`、OneBot 媒体目录白名单与音频 URL 防 SSRF）及视频生产付费配音（`providerRefs.voice`、`EffectGateway` 预算/审批原子复验与 Operation 元数据防重）的离线实现与安全审计加固，详见 `SPEC.md` §29 与 `TASKS.md` §10.8；真实 DeepSeek API 端到端联网验收需由操作者显式运行 `scripts/acceptance/deepseek-speech.mjs --go`，未纳入自动测试。
 
 规范沿用SPEC §1～26，新增§27灾备契约。上一版42条需求与新增FR-DR-001～010共52条，均已映射到TASKS的T00～T22及相应验收；D-19/20、R-14/15和账本v3的任务接线计划已同步。核心、业务模块、生产/迁移/备份灾备的离线实现与 P1/P2 及 F01–F10 整改已完成。2026-11-12 当前 Windows 树回归 417 项、414 通过、0 失败、3 项环境跳过；此前 Linux Node 24/22 整改回归各 406 项全通过，另有真实媒体、双向跨 OS 合成迁移、跨机 full 只读恢复，详见 `report/PRIORITY_FIXES_2026-11-11.md`。后续 owner 独立故障域核验、真实评论及 IM approve 已有单次证据；生产账本迁移、投稿、生产 TTY 媒体与持续 RPO/RTO 等剩余项见 TASKS §0，不把单次或离线测试当作完整真实交付。
 

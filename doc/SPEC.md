@@ -1,12 +1,13 @@
 # dsh-bili-unified 技术规范（Spec）
 
-- 状态：**架构方向已确认；0.2.1-draft 已在本工作区实现；2026-11-21 当前树回归 471 项、468 通过、0 失败、3 项环境跳过；完整真实环境验收与 GATE-MEM 正式签署未完成，现状见 TASKS §0**
+- 状态：**架构方向已确认；0.2.1-draft 已在本工作区实现；2026-12-04 当前树回归 485 项、482 通过、0 失败、3 项环境跳过；完整真实环境验收与 GATE-MEM 正式签署未完成，现状见 TASKS §0**
 - 规范版本：0.2.1-draft
-- 日期：2026-11-06（最近修订：2026-11-21）
+- 日期：2026-11-06（最近修订：2026-12-04）
 - 修订记录：2026-11-05 按 `report/REVIEW_REPORT.md` 完成文档一致性与可执行性修订；2026-11-06 按二次复核收尾测试分类、requestKey与交叉引用；2026-11-09 记录本工作区实现与 P1/P2 修复（离线测试 369 项、367 通过、0 失败、2 skip）；2026-11-11 记录优先级 1–6 整改（F01–F10 修复、当前树 406 项与覆盖率复测、Linux Node 24/22 各 406 项、真实媒体、双向跨 OS 合成迁移、跨机 full 只读恢复），均不改变 GATE-0，也不代表真实外发/独立介质验收完成。
 - 2026-11-12 同步：命令入口当前授权、IM 待重验绑定、通知抑制及仅 IM 迁移重验已整改；证据见 `report/AUTHORITY_FOLLOWUP_2026-11-12.md`，保留此前各轮验收的版本范围。
 - 2026-11-20 同步：补齐 FR-MIG-008 的本地调度启入口 `instance enable-scheduler`（受控 TTY owner 证明；要求实例 active、migration active、recovery normal、owner 与 scheduler 主体已重验且 `scheduler.enabled=true`；写 prepared/enabled 审计事件并清除 `instance.schedulerDisabled`；宿主重启后生效），见 §17.3、§25.4。
 - 2026-11-21 同步：同步 §28 实时自主对话（`src/modules/conversation.js`）与三层版本化记忆（`src/memory.js`）默认关闭的离线实现与安全/一致性加固（workspace 写/私密读隔离、`memory.query` 白名单与强制越权审计、IM 会话并发限流锁与提交前 `im.chat` 复检、`replyTimeoutMs` 接线、DM `resume` 透传 `replyToMsgKey`、B 站 64 位 `msg_key`/`msg_seqno` 精度与 `unknown`/草稿如实记账、评论 `bvid` 自有视频零 token 预检、`memory-revocations.json` 跨进程文件锁）；语法检查 119 文件通过，全量测试 471 项 / 468 通过 / 0 失败 / 3 skip；不构成 GATE-MEM 正式签署或真实外发授权。
+- 2026-12-04 同步：新增 §29 DeepSeek 语音能力（`src/speech.js`、`src/modules/speech.js`）、IM 语音收发（`im.voice.*`）与生产付费配音（`providerRefs.voice` / `deepseek-tts`）默认关闭的离线实现与安全/一致性加固（HTTP/CLI/工具入口隔离、响应流超时与体积上限、WAV 0 字节分块与真实 PCM 时长计算、并发配额串行锁与 workspace `RecoveryHold` 校验、OneBot 音频 URL 防 SSRF/受控重定向、发送前音频失败记 `not_sent`、双付费阶段 `sharedApprovalOperationId` 事务内原子复验及 `applyResult` 落盘 Operation 产物引用防重）；语法检查 126 文件通过，全量测试 485 项 / 482 通过 / 0 失败 / 3 skip；真实 DeepSeek 语音 API 验收需手动执行 `scripts/acceptance/deepseek-speech.mjs --go`。
 - 设计依据：`DESIGN.md`
 - 实施拆解：`TASKS.md`（0.2.1-draft；新增灾备条款、账本 v3、FR-DR-001～010 与 T20～T22 已同步到任务表）
 
@@ -82,6 +83,7 @@ dsh-bili-unified/
     backup-recovery.js
     scheduler-control.js
     memory.js
+    speech.js
     adapters/
       registry.js
       platforms/bilibili.js
@@ -96,6 +98,7 @@ dsh-bili-unified/
       diary.js
       production.js
       publisher.js
+      speech.js
     production/
       runner.mjs
       profiles/local-slideshow.js
@@ -876,9 +879,9 @@ Bundle 可以引用本机管理的 ArtifactStore 而不重复复制大视频；�
 
 ### 17.2 DSH 工具
 
-在工具服务可用且主体可验证时按需注册 status、browse、comment_draft、dm、diary、production、publish、task_get、task_cancel 的 `bili_unified_` 前缀工具。输出为无损 JSON，服务缺失不影响核心/CLI。
+在工具服务可用且主体可验证时按需注册 status、browse、comment_draft、dm、diary、production、publish、tts、asr、task_get、task_cancel 的 `bili_unified_` 前缀工具（共 11 项）。输出为无损 JSON，服务缺失不影响核心/CLI。
 
-工具调用者身份是 Agent，不因为提示词或用户授权文本自动变为 human。生产/发布可创建草稿，真实执行必须等待独立人类审批；不注册 approve/resolve/publish_complete/config/migration 工具。DM 等没有交互审批的动作仍要求显式授予该主体动作权限、开关、白名单和 mode。
+工具调用者身份是 Agent，不因为提示词或用户授权文本自动变为 human。生产/发布可创建草稿，真实执行必须等待独立人类审批；不注册 approve/resolve/publish_complete/config/migration 工具。DM、TTS、ASR 等没有交互审批的动作仍要求显式授予该主体动作权限、开关、限制和显式 `mode`（`bili_unified_asr` 禁止传入本机 `sourcePath`，仅接受受管 `artifactId`）。
 
 ### 17.3 CLI
 
@@ -889,6 +892,10 @@ node cli.mjs config update --file <json-file> --confirm
 node cli.mjs account verify [--platform bilibili]
 node cli.mjs browse --dry|--go
 node cli.mjs diary --date YYYY-MM-DD [--scope <scope>] [--book <book>] [--force]
+node cli.mjs conversation status | conversation poll --dry|--go
+node cli.mjs speech status | speech tts (--text <text>|--text-file <path>) [--voice stella|tide] [--format wav|pcm] [--no-filter-markdown] [--out <path>] --dry|--go
+node cli.mjs speech asr (--artifact <id>|--file <path>) --dry|--go
+node cli.mjs memory status | memory query [--scope <scope>] [--channel <ch>] [--limit <n>]
 node cli.mjs comment --draft <json-file>
 node cli.mjs approval decide <approval-id> approve|reject [--nonce <nonce>] --confirm --dry|--go
 node cli.mjs dm --to <mid> --text <text> --dry|--go
@@ -1416,3 +1423,11 @@ ApprovalService.decide({approvalId, decision, nonce, mode}, trustedHumanContext)
 - `FR-CONV-003`（B 站受限自动回复）：`conversation.bilibili` 可由 `Coordinator` 调度或 `conversation.poll` / `POST /run/conversation` 触发。所有入站 DM 与评论通知必须先经过确定性零 token 过滤器 `evaluateBilibiliNecessity`（含 `bvid` 通知前置解析自有视频检查）过滤灌水/致谢/广告/过期/非白名单及自有内容；通过后受 `maxTokens` 上限与 `[SKIP]` 逃生开关约束。64 位 `msg_key`/`msg_seqno` 须按原始十进制字符串解析并采用高精度整数比较；DM 回复前在写模式下预检互关并使用 `replyToMsgKey` 绑定幂等目标键（支持人工 `resume` 沿用原 `replyToMsgKey`）；发送结果为 `unknown`/`failed`/`not_sent` 时不得计为已回复或写入 `conversation.bilibili.replied`；评论回复遵循 `comments.mode`（`approval`/`auto`，草稿单独记 `drafted` 与 `conversation.bilibili.drafted`）、`parent > 0` 楼层目标键隔离且强制 `allowPrivate: false`。
 - `FR-MEM-001`（§9 三层版本化记忆）：`MemoryService`（`src/memory.js`）维护 `fact`、`preference`、`experience` 三层版本化条目，强制 `expectedRevision` 乐观并发、同键等权冲突转 `disputed`、人类确认 `preference` 降级冲突 `experience`、`validUntil` 自动过期、基于归档日志（含恢复前父 epoch 与 >2000 事件）的 `rebuildFacts`、密文/绝对路径/原始对话拒绝、正整数 `limit` 校验、严格 scope 与 `private` ACL 隔离（`workspace/*` 仅 owner 可写/重建且 `private` 仅 owner 可读；`revise`/`supersede`/`revoke` 强制校验人类来源证明；`memory.query` 参数白名单并强制越权审计）。
 - `FR-MEM-002`（跨备份撤销持久化与恢复隔离）：`BackupService` 记录 `memoryCoverage` 并在备份库跨进程文件锁保护下将撤销/墓碑同步至 `<destinationRoot>/memory-revocations.json`；`RecoveryService.restore` 通过 `applyRevocationsToState` 重放已知撤销与墓碑防止旧备份复活已遗忘内容，并在缺失完备性证明时将存活的 `preference`/`experience` 隔离为 `revoked_unknown`，仅本地 owner 通过一次性人类证明调用 `verifyAfterRecovery`（`revise`/`revoke`/`tombstone`）后方可恢复使用。
+
+
+## 29. DeepSeek 语音合成与识别契约（TTS / ASR / IM 语音 / 生产配音）
+
+- `FR-SPEECH-001`（默认关闭、按需动态加载与配置隔离）：`speech.*`、`im.voice.*` 与 `im.onebot.mediaDirs` 默认均关闭或为空（`speech.enabled=false`、`speech.tts.enabled=false`、`speech.asr.enabled=false`、`speech.asr.transcodeWithFfmpeg=false`、`im.voice.inboundEnabled=false`、`im.voice.replyMode="text"`），且全部排除在 `HTTP_CONFIG_PATHS` 之外，禁止经 HTTP `PATCH /config` 远程开启或改写。`src/modules/speech.js` 仅在 `speech.enabled=true` 时动态导入（支持配置热更新懒加载），默认启动零模块导入、零网络调用、零 `ffmpeg` 探测、零 `workDir` 写入；包导出新增 `./speech`。
+- `FR-SPEECH-002`（官方客户端、流式边界与托管模块）：`DeepSeekSpeechClient`（`src/speech.js`）调用 `POST ${baseUrl}/tools/tts` 与 `POST ${baseUrl}/tools/asr`，默认复用 `agent.baseUrl`/`agent.apiKeyEnv`（可由 `speech.baseUrl`/`speech.apiKeyEnv` 覆盖，要求 HTTPS 与合法环境变量名）。客户端在发网前纯 JS 校验 TTS 计费字符（汉字=2、其余=1，上限 10000 且 JSON 请求体 ≤ 64KiB）与 ASR 音频头（16-bit PCM WAV 8k–48k Hz 或 Ogg Opus，≤ 8MiB / ≤ 120s；允许 WAV 0 字节元数据 chunk 且对 PCM 强制以采样率/声道/位深推导真实字节率防止伪造 `byteRate` 绕过时长上限）；单次 `AbortController` 超时覆盖网络请求与响应体读取全过程，TTS 响应流式受 64MiB 上限保护。`SpeechModule`（`src/modules/speech.js`）以 `ArtifactStore` 托管 TTS 产物（支持 `.wav`/`.pcm`），按特性串行锁执行 `maxPerHour`/`maxPerDay` 额度与 `assertWritablePhase` / workspace `RecoveryHold` / `checkpointFence` 校验；原始 ASR 转写文本仅返回调用方，禁止写入 `state.json`、`requests` 摘要或事件日志（仅记录 `textHash`/`textLength`）。可选本地转码仅在 `speech.asr.transcodeWithFfmpeg=true` 且配置绝对路径 `ffmpegPath` 时无 shell 执行（`-protocol_whitelist file,pipe`）。HTTP（`POST /speech/tts`、`POST /speech/asr`）与 DSH 工具（`bili_unified_tts`/`bili_unified_asr`）强制显式 `mode` 且禁止向 ASR 传入本机 `sourcePath`；本地文件直读仅限 `local_cli` owner 在 `security.allowedSourceDirs` 白名单内执行（拒绝软/硬链接）。
+- `FR-SPEECH-003`（IM 语音收发与安全隔离）：`OneBotQqHost`（`src/adapters/channels/onebot-qq.js`）零 I/O 提取 `record` 语音段，仅在 `ImBridge` 完成绑定、`im.chat` 范围、私聊限制、四元去重与限流预检后才按需调用 `fetchAudio`（支持 `get_record` base64、受 `im.onebot.mediaDirs`/`security.allowedSourceDirs` 白名单与软/硬链接校验保护的本地文件，以及仅允许 OneBot 同源或公网 HTTPS 非私网/非回环主机的音频下载与受控跳转）。ASR 转写结果严格仅进入自然语言聊天通道，禁止解析为结构化命令或审批决定。出站回复按 `im.voice.replyMode`（`text`/`mirror`/`always`）与 `im.voice.maxReplyChars` 合成托管 WAV，outbox 仅持久保存 `media` 产物引用而不写入 raw base64；TTS 失败按 `im.voice.fallbackToText` 回退纯文本并审计 `im.chat.voice_fallback`；发送前读取或校验出站音频产物失败须返回 `not_sent`（落账 `failed`，不误标 `unknown`）。
+- `FR-SPEECH-004`（视频生产付费配音 Provider）：`ProductionModule` 支持 `providerRefs.voice`（`deepseek-tts`，与手动音频产物互斥，要求正数 `maxPaidCostMinor`、profile 声明 `providerRefs.voice` 及实例 `production:paid` 能力），经 `EffectGateway` 预算预留、备份保护、`RecoveryHold` 与 `OPERATION_UNKNOWN` 保护执行。`script` 与 `voice` 双付费阶段复用同一任务审批时，在 `EffectGateway` 预留与派发事务内经 `sharedApprovalOperationId` 原子复验审批、主体与绑定状态；`dispatchOperation` 经 `applyResult` 将 `generatedAudioArtifactId` 持久写入 Operation 元数据，使 `voice` 阶段在 checkpoint 落盘前崩溃重跑或 `resume()` 时可复用已确认产物或因 `unknown` 阻断，防止二次扣费。真实联网验收仅由手动脚本 `scripts/acceptance/deepseek-speech.mjs --go` 显式触发，不纳入自动回归。
