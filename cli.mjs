@@ -27,7 +27,8 @@ const BOOLEAN_FLAGS = [
   'probe',
   'source-stopped',
   'target-stopped',
-  'failed-only'
+  'failed-only',
+  'no-filter-markdown'
 ];
 
 function parseArgs(argv) {
@@ -136,6 +137,7 @@ function isReadOnlyInspection(command) {
   return (
     (command[0] === 'im' && command[1] === 'status') ||
     (command[0] === 'conversation' && command[1] === 'status') ||
+    (command[0] === 'speech' && command[1] === 'status') ||
     (command[0] === 'memory' && (command[1] === 'status' || command[1] === 'query')) ||
     (command[0] === 'migration' && command[1] === 'status') ||
     (command[0] === 'backup' && (command[1] === 'status' || command[1] === 'verify')) ||
@@ -330,6 +332,8 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         'node cli.mjs instance enable-scheduler [--note <note>] --confirm',
         'node cli.mjs browse --dry|--go | diary --date <date> [--scope <scope>] [--book <book>] [--force]',
         'node cli.mjs conversation status | conversation poll --dry|--go',
+        'node cli.mjs speech status | speech tts (--text <text>|--text-file <path>) [--voice stella|tide] [--format wav|pcm] [--no-filter-markdown] [--out <path>] --dry|--go',
+        'node cli.mjs speech asr (--artifact <id>|--file <path>) --dry|--go',
         'node cli.mjs memory status | memory query [--scope <scope>] [--channel <ch>] [--limit <n>]',
         'node cli.mjs memory add --file <json> [--confirm] | memory revise <id> --expected-revision <n> [--file <json>] [--confirm]',
         'node cli.mjs memory revoke <id> [--expected-revision <n>] [--reason <text>] --confirm | memory tombstone <id> [--expected-revision <n>] [--reason <text>] --confirm',
@@ -542,6 +546,55 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     if (command[0] === 'status') {
       print(stdout, await runtime.status(principal));
       return 0;
+    }
+    if (command[0] === 'speech') {
+      const sub = command[1];
+      if (sub === 'status') {
+        const status = await runtime.status(principal);
+        print(stdout, status.components.speech);
+        return 0;
+      }
+      if (sub === 'tts') {
+        const mode = modeFrom(flags, { required: true });
+        const hasText = flags.text !== undefined && flags.text !== true;
+        const hasFile = flags['text-file'] !== undefined && flags['text-file'] !== true;
+        if (hasText === hasFile) {
+          throw new CliUsageError('speech tts requires exactly one of --text <text> or --text-file <path>');
+        }
+        const text = hasText
+          ? String(flags.text)
+          : await fsp.readFile(path.resolve(String(flags['text-file'])), 'utf8');
+        const input = {
+          text,
+          ...(flags.voice && flags.voice !== true ? { voiceId: String(flags.voice) } : {}),
+          ...(flags.format && flags.format !== true ? { format: String(flags.format) } : {}),
+          ...(flags['no-filter-markdown'] === true ? { filterMarkdown: false } : {})
+        };
+        const outcome = await dispatch(runtime, principal, 'speech.tts', input, mode);
+        if (mode === 'go' && !outcome.result?.dryRun && flags.out && flags.out !== true && outcome.result?.artifact?.artifactId) {
+          const outPath = path.resolve(String(flags.out));
+          const resolved = await runtime.artifactStore.resolveManagedPath(outcome.result.artifact.artifactId, { verify: true });
+          await fsp.mkdir(path.dirname(outPath), { recursive: true });
+          await fsp.copyFile(resolved.absolute, outPath);
+          outcome.result.exportedPath = outPath;
+        }
+        print(stdout, outcome);
+        return 0;
+      }
+      if (sub === 'asr') {
+        const mode = modeFrom(flags, { required: true });
+        const hasArtifact = flags.artifact !== undefined && flags.artifact !== true;
+        const hasFile = flags.file !== undefined && flags.file !== true;
+        if (hasArtifact === hasFile) {
+          throw new CliUsageError('speech asr requires exactly one of --artifact <id> or --file <path>');
+        }
+        const input = hasArtifact
+          ? { artifactId: String(flags.artifact) }
+          : { sourcePath: path.resolve(String(flags.file)) };
+        print(stdout, await dispatch(runtime, principal, 'speech.asr', input, mode));
+        return 0;
+      }
+      throw new CliUsageError('unknown speech subcommand; expected status, tts, or asr');
     }
     // Read-only IM inspection: adapter/bridge capability state, local bindings
     // and inbox/outbox counters. No message is sent and no human proof is asked.

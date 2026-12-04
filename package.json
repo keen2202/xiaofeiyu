@@ -13,7 +13,8 @@
     "./backup": "./src/backup-recovery.js",
     "./migration": "./src/migration.js",
     "./memory": "./src/memory.js",
-    "./conversation": "./src/modules/conversation.js"
+    "./conversation": "./src/modules/conversation.js",
+    "./speech": "./src/modules/speech.js"
   },
   "bin": {
     "dsh-bili-unified": "./cli.mjs"

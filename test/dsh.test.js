@@ -129,6 +129,8 @@ test('tools expose only the non-sensitive command surface', async () => {
     const names = runtime.tools.map((tool) => tool.name);
     assert.ok(names.includes('bili_unified_status'));
     assert.ok(names.includes('bili_unified_comment_draft'));
+    assert.ok(names.includes('bili_unified_tts'));
+    assert.ok(names.includes('bili_unified_asr'));
     for (const forbidden of ['approve', 'resolve', 'complete', 'config', 'migration', 'backup']) {
       assert.equal(names.some((name) => name.includes(forbidden)), false);
     }

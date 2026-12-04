@@ -350,7 +350,7 @@ test('plugin apply mounts with host trust, unregisters on dispose and tolerates 
   try {
     assert.ok(applied.runtime);
     assert.equal(applied.mounted, true);
-    assert.equal(registered.tools.length, 9);
+    assert.equal(registered.tools.length, 11);
     const runtime = applied.runtime;
     assert.equal(runtime.paths.dataDir, path.join(root, 'dsh-bili-unified'));
     const status = await registered.handler({ method: 'GET', url: `${HTTP_PREFIX}/status`, body: {} });
@@ -367,7 +367,7 @@ test('plugin apply mounts with host trust, unregisters on dispose and tolerates 
   } finally {
     await applied.dispose();
     assert.equal(registered.handler, null);
-    assert.equal(registered.disposedTools, 9);
+    assert.equal(registered.disposedTools, 11);
     assert.equal(typeof registered.lifecycle, 'function');
     await registered.lifecycle();
     await fs.rm(root, { recursive: true, force: true });

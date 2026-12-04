@@ -46,6 +46,8 @@ export const HOST_AGENT_SCOPES = Object.freeze([
   'diary.generate.own',
   'production.create',
   'publish.create',
+  'speech.tts',
+  'speech.asr',
   'task.read.own',
   'task.cancel.own'
 ]);
@@ -448,9 +450,48 @@ export async function createRuntime(options = {}) {
       publisher,
       conversation,
       memory,
+      speech: null,
       configService
     }
   });
+  // Optional Speech module (DeepSeek official TTS / ASR): dynamically imported
+  // only when `speech.enabled` is true so default startups stay lightweight and
+  // perform zero speech module imports, network calls or workDir writes.
+  let speech = null;
+  const ensureSpeechLoaded = async (currentConfig) => {
+    if (currentConfig?.speech?.enabled !== true) {
+      if (speech) speech.reconfigure(currentConfig);
+      production.paidVoiceProvider = null;
+      return speech;
+    }
+    if (!speech) {
+      const { SpeechModule } = await import('./modules/speech.js');
+      speech = new SpeechModule({
+        store,
+        configService,
+        artifactStore,
+        fetchImpl,
+        env,
+        now,
+        logger,
+        runTool: hooks.speech?.runTool || null
+      });
+      commandService.services.speech = speech;
+    } else {
+      speech.reconfigure(currentConfig);
+    }
+    production.paidVoiceProvider = currentConfig.speech?.tts?.enabled === true
+      ? speech.createProductionVoiceProvider()
+      : null;
+    return speech;
+  };
+  if (config.speech?.enabled === true) {
+    try {
+      await ensureSpeechLoaded(config);
+    } catch (error) {
+      logger?.warn?.('speech module unavailable', { code: error.code, message: error.message });
+    }
+  }
   // Optional IM bridge: loaded dynamically (and only when an IM host/enablement
   // exists) so the default core does not import the channel adapter module.
   // A host may be injected (host-provided dsh-im), otherwise the optional local
@@ -475,7 +516,7 @@ export async function createRuntime(options = {}) {
         if (imHostResolved) imHostSource = 'onebot-v11';
       }
       const { DshImChannelAdapter, ImBridge } = await import('./adapters/channels/dsh-im.js');
-      imAdapter = new DshImChannelAdapter({ host: imHostResolved, config, now, logger });
+      imAdapter = new DshImChannelAdapter({ host: imHostResolved, config, artifactStore, now, logger });
       imBridge = new ImBridge({
         store,
         identity,
@@ -484,6 +525,7 @@ export async function createRuntime(options = {}) {
         configService,
         channel: imAdapter,
         conversation,
+        getSpeech: () => runtime.speech,
         now,
         logger
       });
@@ -572,7 +614,7 @@ export async function createRuntime(options = {}) {
     ticks: 0,
     start() {
       const current = configService.get();
-      if (this.timer || !['browse', 'comments', 'directMessages', 'diary', 'production', 'publishing', 'im', 'conversation', 'memory'].some(key => current[key]?.enabled)) return;
+      if (this.timer || !['browse', 'comments', 'directMessages', 'diary', 'production', 'publishing', 'im', 'conversation', 'memory', 'speech'].some(key => current[key]?.enabled)) return;
       this.timer = setInterval(() => this.tick().catch(error => logger?.warn?.('journal maintenance failed', { code: error.code })), 1000);
       this.timer.unref?.();
     },
@@ -632,6 +674,7 @@ export async function createRuntime(options = {}) {
     publisher,
     conversation,
     memory,
+    speech,
     coordinator,
     commandService,
     imAdapter,
@@ -743,6 +786,23 @@ export async function createRuntime(options = {}) {
           logger?.warn?.('agent reconfigure failed', { code: error.code, message: error.message });
         }
       }
+      try {
+        await ensureSpeechLoaded(current);
+        runtime.speech = speech;
+      } catch (error) {
+        logger?.warn?.('speech reconfigure failed', { code: error.code, message: error.message });
+      }
+      if (imAdapter) {
+        imAdapter.config = current;
+      }
+      if (imHostResolved && Array.isArray(imHostResolved.allowedMediaDirs)) {
+        imHostResolved.allowedMediaDirs = [
+          ...(Array.isArray(current?.im?.onebot?.mediaDirs) ? current.im.onebot.mediaDirs : []),
+          ...(Array.isArray(current?.security?.allowedSourceDirs) ? current.security.allowedSourceDirs : [])
+        ]
+          .filter((dir) => typeof dir === 'string' && path.isAbsolute(dir))
+          .map((dir) => path.resolve(dir));
+      }
       if (typeof client?.reconfigure === 'function') {
         try {
           client.reconfigure(current);
@@ -765,7 +825,7 @@ export async function createRuntime(options = {}) {
           error: null
         };
       }
-      const featureKeys = ['browse', 'comments', 'directMessages', 'diary', 'production', 'publishing', 'im', 'conversation', 'memory'];
+      const featureKeys = ['browse', 'comments', 'directMessages', 'diary', 'production', 'publishing', 'im', 'conversation', 'memory', 'speech'];
       const enabledChanged = featureKeys.some((key) => Boolean(previous?.[key]?.enabled) !== Boolean(current?.[key]?.enabled));
       if (enabledChanged) {
         await maintenance.stop();
@@ -903,6 +963,22 @@ export async function createRuntime(options = {}) {
           scheduler
         },
         conversation: conversation.status(),
+        speech: runtime.speech
+          ? runtime.speech.status()
+          : {
+              enabled: currentConfig.speech?.enabled === true,
+              moduleAvailable: false,
+              tts: {
+                enabled: currentConfig.speech?.enabled === true && currentConfig.speech?.tts?.enabled === true,
+                voiceId: currentConfig.speech?.tts?.voiceId || 'stella',
+                format: currentConfig.speech?.tts?.format || 'wav'
+              },
+              asr: {
+                enabled: currentConfig.speech?.enabled === true && currentConfig.speech?.asr?.enabled === true,
+                transcodeWithFfmpeg: currentConfig.speech?.asr?.transcodeWithFfmpeg === true,
+                ffmpegBound: Boolean(currentConfig.speech?.asr?.ffmpegPath)
+              }
+            },
         memory: await memory.status().catch((error) => ({
           enabled: currentConfig.memory?.enabled === true,
           error: { code: error.code || 'DEPENDENCY_UNAVAILABLE', message: sanitizeErrorMessage(error.message) }
@@ -1054,6 +1130,24 @@ export function createHttpHandler(runtime) {
         const mode = explicitMode(body, { required: false, defaultMode: 'dry' });
         const result = await runtime.commandService.execute(
           envelope('conversation.poll', body.input || {}, mode),
+          principal,
+          { trusted: true, sourceKind: 'http' }
+        );
+        return { status: 200, body: result };
+      }
+      if (method === 'POST' && pathname === '/speech/tts') {
+        const mode = explicitMode(body);
+        const result = await runtime.commandService.execute(
+          envelope('speech.tts', body.input || body, mode),
+          principal,
+          { trusted: true, sourceKind: 'http' }
+        );
+        return { status: 200, body: result };
+      }
+      if (method === 'POST' && pathname === '/speech/asr') {
+        const mode = explicitMode(body);
+        const result = await runtime.commandService.execute(
+          envelope('speech.asr', body.input || body, mode),
           principal,
           { trusted: true, sourceKind: 'http' }
         );
@@ -1212,7 +1306,7 @@ export function createTools(runtime) {
       if (action === 'status.get') return JSON.parse(JSON.stringify(await runtime.status(principal)));
       const input = args || {};
       let mode = 'dry';
-      if (['browse.run', 'dm.send', 'production.create', 'publish.create'].includes(action)) {
+      if (['browse.run', 'dm.send', 'production.create', 'publish.create', 'speech.tts', 'speech.asr'].includes(action)) {
         if (input.mode === undefined) {
           throw new AppError('CONFIG_INVALID', 'mode is required and must be dry or go', {
             details: { reason: 'mode_required', action }
@@ -1237,6 +1331,8 @@ export function createTools(runtime) {
     tool('diary', 'Generate a scope diary', 'diary.generate'),
     tool('production', 'Create a production task or dry-run plan', 'production.create'),
     tool('publish', 'Create an independent publish task', 'publish.create'),
+    tool('tts', 'Synthesize text into a managed audio artifact via DeepSeek TTS', 'speech.tts'),
+    tool('asr', 'Transcribe a managed audio artifact into text via DeepSeek ASR', 'speech.asr'),
     tool('task_get', 'Read one task owned by the caller', 'task.get'),
     tool('task_cancel', 'Request cancellation of one owned task', 'task.cancel')
   ];

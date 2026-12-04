@@ -199,7 +199,12 @@ export class CommandService {
       await this.store.transaction(async (draft, tx) => {
         principal = this._currentPrincipal(principal, draft, sourceKind);
         this._authorize(request, principal, draft, sourceKind);
-        if (['browse.run', 'comment.draft', 'dm.send', 'production.create', 'publish.create'].includes(request.action)) tx.assertBusinessAcceptance();
+        if (
+          ['browse.run', 'comment.draft', 'dm.send', 'production.create', 'publish.create'].includes(request.action) ||
+          (['speech.tts', 'speech.asr'].includes(request.action) && request.mode === 'go')
+        ) {
+          tx.assertBusinessAcceptance();
+        }
         if (draft.requests[requestKey]) {
           throw new AppError('DUPLICATE_OPERATION', 'concurrent request reservation exists', { retryable: true });
         }
@@ -324,6 +329,8 @@ export class CommandService {
       'browse.run': 'browse.run',
       'diary.generate': 'diary.generate.own',
       'conversation.poll': 'conversation.run',
+      'speech.tts': 'speech.tts',
+      'speech.asr': 'speech.asr',
       'memory.add': 'memory.write.own',
       'memory.revise': 'memory.write.own',
       'memory.supersede': 'memory.write.own',
@@ -407,6 +414,44 @@ export class CommandService {
           mode: request.mode
         });
         return { executionMode: request.mode, result };
+      }
+      case 'speech.tts': {
+        const speech = this.services.speech;
+        if (!speech) {
+          if (!this.configService.get().speech?.enabled) {
+            throw new AppError('FEATURE_DISABLED', 'speech feature is disabled');
+          }
+          throw new AppError('CAPABILITY_UNSUPPORTED', 'speech service is unavailable');
+        }
+        const result = await speech.tts({
+          text: request.input.text,
+          voiceId: request.input.voiceId ?? null,
+          format: request.input.format ?? null,
+          filterMarkdown: request.input.filterMarkdown ?? null,
+          mode: request.mode,
+          principal,
+          visibility: request.input.visibility || 'workspace'
+        });
+        return { executionMode: result.executionMode, dryRun: result.dryRun === true, result };
+      }
+      case 'speech.asr': {
+        if (sourceKind !== 'cli' && request.input.sourcePath !== undefined && request.input.sourcePath !== null) {
+          throw new AppError('FORBIDDEN', 'sourcePath is only accepted from the local CLI; pass an imported artifactId instead');
+        }
+        const speech = this.services.speech;
+        if (!speech) {
+          if (!this.configService.get().speech?.enabled) {
+            throw new AppError('FEATURE_DISABLED', 'speech feature is disabled');
+          }
+          throw new AppError('CAPABILITY_UNSUPPORTED', 'speech service is unavailable');
+        }
+        const result = await speech.asr({
+          artifactId: request.input.artifactId ?? null,
+          sourcePath: request.input.sourcePath ?? null,
+          mode: request.mode,
+          principal
+        });
+        return { executionMode: result.executionMode, dryRun: result.dryRun === true, result };
       }
       case 'memory.add': {
         const memory = this.services.memory;
@@ -768,6 +813,18 @@ export class CommandService {
         externalId: outcome.receipt.externalId,
         verification: outcome.receipt.verification
       };
+    }
+    if (outcome.result?.artifact?.artifactId) {
+      summary.artifactId = outcome.result.artifact.artifactId;
+    }
+    if (outcome.result?.requestId) {
+      summary.requestId = outcome.result.requestId;
+    }
+    if (outcome.result?.billedChars !== undefined) {
+      summary.billedChars = outcome.result.billedChars;
+    }
+    if (outcome.result?.durationMs !== undefined) {
+      summary.durationMs = outcome.result.durationMs;
     }
     return summary;
   }
